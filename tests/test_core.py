@@ -165,10 +165,14 @@ def test_three_non_blocking_tools_and_search():
 
 
 def test_proactive_video_off():
+    assert core._PROACTIVE_POLICY in _text(core.build_setup())
     setup = core.build_setup(proactive_video=False)
     assert "proactivity" not in setup
     assert "turnCoverage" not in setup["realtimeInputConfig"]
+    assert core._PROACTIVE_POLICY not in _text(setup)
     assert "Proactive video" not in _text(setup)
+    assert core._PROACTIVE_POLICY not in core.build_system_instruction(
+        core.DEFAULT_SETTINGS, proactive_video=False)
 
 
 def test_rant_lock_disables_server_vad():
@@ -252,7 +256,7 @@ def test_create_session_mints_single_use_token(monkeypatch):
     session = core.create_session({"proactive_video": True, "rant_lock": True, "thinking_level": "low",
                                    "resume_handle": "handle-12345"})
     assert set(session) == {"token", "ws_url", "expires_at", "resumed", "rant_lock",
-                            *core.DEFAULT_SETTINGS}
+                            "proactive_video_pref", *core.DEFAULT_SETTINGS}
     assert session["rant_lock"] and session["resumed"] and session["thinking_level"] == "low"
     assert sent["url"] == core.TOKEN_URL
     body = sent["body"]
@@ -260,6 +264,20 @@ def test_create_session_mints_single_use_token(monkeypatch):
     setup = body["bidiGenerateContentSetup"]
     assert setup["realtimeInputConfig"]["automaticActivityDetection"] == {"disabled": True}
     assert FAKE_KEY not in str(body) and FAKE_KEY not in str(session)
+
+
+@pytest.mark.parametrize("mode", core.DELEGATION_MODES)
+@pytest.mark.parametrize("saved", [True, False])
+def test_session_returns_delegation_mode_and_saved_proactive_video(config, monkeypatch, mode, saved):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_google_request", lambda url, key, body=None: {"name": "auth_tokens/fake"})
+    _settings_in(config, delegation_mode=mode, proactive_video=saved)
+    session = core.create_session({})
+    assert session["delegation_mode"] == mode
+    assert session["proactive_video"] is saved and session["proactive_video_pref"] is saved
+    # An override changes what this call runs with, never what is reported as saved.
+    session = core.create_session({"proactive_video": not saved})
+    assert session["proactive_video"] is (not saved) and session["proactive_video_pref"] is saved
 
 
 def test_create_session_errors(monkeypatch):
@@ -599,6 +617,16 @@ def test_result_policy_is_verbatim_and_still_delegates():
         assert needle in text
 
 
+@pytest.mark.parametrize("mode", core.DELEGATION_MODES)
+def test_result_policy_separates_acceptance_receipts_from_replies(mode):
+    text = _text(core.build_setup(delegation_mode=mode))
+    assert ('A tool response like {"status": "accepted"} only means Hermes received the request and is '
+            "working on it — never treat it as a finished result.") in text
+    assert ('A message starting "[Task result" is Hermes\'s completed reply, the same one the user sees '
+            "in the chat. ALWAYS speak it faithfully as soon as it arrives.") in text
+    assert "(or a tool response)" not in text
+
+
 def test_log_all_turns_defaults_on(config, monkeypatch):
     assert core.DEFAULT_SETTINGS["log_all_turns"] is True
     assert core.load_settings()["log_all_turns"] is True
@@ -918,6 +946,31 @@ def test_delegation_mode_changes_the_instruction(config):
         assert "Google Search: you may" not in text
     assert "Delegating (engine first)" in _text(core.build_setup(delegation_mode="engine_first"))
     assert "Google Search: you may" in _text(core.build_setup(google_search=True))
+
+def test_engine_first_never_troubleshoots_on_its_own(config):
+    first = _text(core.build_setup())
+    for needle in ("Never give troubleshooting advice", "command line instructions", "technical guesses",
+                   "next steps on your own", "Call ask_hermes, or steer_hermes if a task is running",
+                   "didn't work, failed or errored", "pasted, ran or tried", "corrects what happened",
+                   "reacts to ongoing work", "Answer directly ONLY for pure greetings and small talk",
+                   "to repeat what was just said in this call", "currently visible on screen or camera",
+                   "failed command you can see is not a plain question"):
+        assert needle in first
+    assert "repeat or clarify" not in first
+    _settings_in(config, delegation_mode="balanced")
+    assert "Never give troubleshooting advice" not in _text(core.build_setup())
+
+
+def test_visual_context_is_omitted_without_shared_video():
+    declarations = core.build_setup()["tools"][0]["functionDeclarations"]
+    described = [d["parameters"]["properties"]["visual_context"]["description"]
+                 for d in declarations if "visual_context" in d.get("parameters", {}).get("properties", {})]
+    assert len(described) == 2
+    for text in described:
+        assert ("Only include when screen or webcam is actively shared and visually relevant; omit this "
+                "field when no video is shared (never pass 'None' or 'N/A').") in text
+    assert all("visual_context" not in d["parameters"]["required"] for d in declarations if "parameters" in d)
+    assert "With no video shared, leave the field out." in _text(core.build_setup())
 
 
 def test_session_returns_saved_settings_and_default_rant_lock(config, monkeypatch):

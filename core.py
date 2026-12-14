@@ -717,14 +717,17 @@ leave a finished question or request in silence.
 that same turn. Never say something was done unless a task result in this call says so.
 - The request must stand on its own. Include every constraint, name, number, date, file and thing to \
 avoid that the user gave, in their own words. Do not shorten a long explanation into a summary.
-- Fill visual_context with what is on the screen or webcam that matters (app, page, visible text, \
-error messages, what they are pointing at). Hermes cannot see your video.
+- While the screen or webcam is shared, fill visual_context with what matters on it (app, page, \
+visible text, error messages, what they are pointing at), because Hermes cannot see your video. \
+With no video shared, leave the field out.
 - After calling, confirm in a few words and stop.
 - Call cancel_hermes only when the user wants the work stopped.
 
 Results:
-- A message starting "[Task result" (or a tool response) is Hermes's reply, the same one the user \
-sees in the chat. ALWAYS speak it, as soon as it arrives.
+- A tool response like {"status": "accepted"} only means Hermes received the request and is working \
+on it — never treat it as a finished result.
+- A message starting "[Task result" is Hermes's completed reply, the same one the user sees in the \
+chat. ALWAYS speak it faithfully as soon as it arrives.
 - Speak it faithfully, as written: keep every name, number, amount, date and decision exact, and \
 keep anything that needs the user's answer. Do not summarize it, reword its facts or add your own \
 opinion.
@@ -747,8 +750,15 @@ Delegating (engine first):
 - For every task, action, file, check, log, draft, send, lookup, work question or request for \
 information, however small, call ask_hermes in the SAME turn. Do not answer it from your own \
 knowledge. If a task is already running and this changes or adds to it, call steer_hermes instead.
-- Answer directly only for greetings and small talk, to repeat or clarify what you yourself just said \
-in this call, or for a plain question about what is visible on screen or camera. When in doubt, \
+- Never give troubleshooting advice, terminal or command line instructions, technical guesses or work \
+next steps on your own. Those come only from Hermes.
+- Call ask_hermes, or steer_hermes if a task is running, whenever the user says something didn't \
+work, failed or errored, says they pasted, ran or tried something, corrects what happened, or reacts \
+to ongoing work ("I pasted it in the chat, it didn't work"). Pass on their words; do not coach them \
+first.
+- Answer directly ONLY for pure greetings and small talk ("hey", "thanks"), to repeat what was just \
+said in this call, or for a plain question about what is currently visible on screen or camera. \
+Fixing an error or failed command you can see is not a plain question; delegate it. When in doubt, \
 delegate. Never say you lack access; ask Hermes.
 - Questions about the work itself are work questions, even when the chat history seems to answer \
 them: where things stand, why something is blocked or late, whether something is ready, what \
@@ -848,7 +858,9 @@ def _string(description: str) -> dict[str, str]:
     return {"type": "STRING", "description": description}
 
 
-_VISUAL = _string("What is visible on the user's screen or webcam that Hermes needs to know.")
+_VISUAL = _string("What is visible on the user's screen or webcam that Hermes needs to know. "
+                  "Only include when screen or webcam is actively shared and visually relevant; "
+                  "omit this field when no video is shared (never pass 'None' or 'N/A').")
 
 
 def tool_declarations() -> list[dict[str, Any]]:
@@ -980,7 +992,9 @@ def _create_session(body: dict[str, Any]) -> dict[str, Any]:
     if not token:
         raise GeminiApiError(502, "Gemini did not return a session token.")
     # Every setting rides along so the client can apply its own half without a second request.
+    # ``proactive_video`` is what this call runs with; ``proactive_video_pref`` is the saved toggle.
     return {**{name: opts[name] for name in DEFAULT_SETTINGS},
+            "proactive_video_pref": settings["proactive_video"],
             "log_all_turns": settings["log_all_turns"], "rant_lock": opts["rant_lock"],
             "token": token, "ws_url": WS_URL, "expires_at": _iso(expires), "resumed": bool(handle)}
 
