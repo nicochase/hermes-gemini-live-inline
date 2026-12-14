@@ -34,7 +34,7 @@ from typing import Any, Iterator, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live-inline"
-VERSION = "0.1.4"
+VERSION = "0.1.5"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 TOKEN_URL = f"{API_ROOT}/v1beta/auth_tokens"

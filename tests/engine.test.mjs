@@ -3374,3 +3374,69 @@ test('a goAway deadline takes priority over a stalled model turn', async t => {
   assert.equal(first.readyState, 3)
   assert.equal(h.sockets.length, 2)
 })
+
+test('a forced rotation resolves the deferred setting and clears thinking', async t => {
+  const h = harness(t)
+  await h.engine.start({ proactiveVideo: true })
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Still speaking.' } } })
+  const changed = h.engine.setProactiveVideo(false)
+  assert.equal(typeof changed?.then, 'function')
+  let done = false
+  changed.then(() => { done = true })
+  h.socket.message({ goAway: { timeLeft: '3s' } })
+  await h.advance(1400)
+  assert.equal(done, false)
+  await h.advance(200)
+  assert.equal(done, true)
+  assert.equal(h.engine.getState().phase, 'listening')
+  assert.equal(h.sockets.length, 2)
+})
+
+for (const [prefix, suffix, method] of [
+  ['Check ', 'Monday too.', 'prompt.submit'],
+  ['for the design ', 'review with Alice.', 'session.steer'],
+]) {
+  test('acknowledgment completion preserves the unfinished phrase ' + prefix.trim(), async t => {
+    const h = harness(t)
+    await h.engine.start()
+    h.input('Check Friday calendar.')
+    h.tool('ask_hermes', { request: 'Check Friday calendar.' })
+    await h.advance(450)
+    h.socket.message({ serverContent: { outputTranscription: { text: 'On it.' } } })
+    h.input(prefix)
+    await h.advance(30)
+    h.socket.message({ serverContent: { turnComplete: true } })
+    await h.advance(200)
+    assert.equal(h.engine.getState().rantBuffer, prefix)
+    assert.equal(h.calls.length, 1)
+    h.input(suffix)
+    await h.advance(1250)
+    assert.deepEqual(h.calls.map(c => c.method), ['prompt.submit', method])
+    assert.equal(h.calls[1].params.text, prefix + suffix)
+  })
+}
+
+test('a cancelled reply can signal completion separately from the interruption', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Here is the summary.' } } })
+  h.socket.message({ serverContent: { interrupted: true, inputTranscription: { text: 'My budget' } } })
+  await h.advance(20)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  assert.equal(h.engine.getState().rantBuffer, 'My budget')
+  h.input(' should be 500 dollars.')
+  await h.advance(1300)
+  assert.deepEqual(h.calls.map(c => c.params.text), ['My budget should be 500 dollars.'])
+})
+
+test('stopping a call resolves pending proactive settings without opening another socket', async t => {
+  const h = harness(t)
+  await h.engine.start({ proactiveVideo: true })
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Still speaking.' } } })
+  const changed = h.engine.setProactiveVideo(false)
+  await h.engine.stop()
+  await changed
+  await h.advance(13000)
+  assert.equal(h.sockets.length, 1)
+  assert.equal(h.timers.size, 0)
+})

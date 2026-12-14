@@ -1302,9 +1302,11 @@ function createInlineLiveEngine(deps) {
           utterance += 1
           // A trailing clause during the tool acknowledgment belongs to the task
           // already in progress, unless it clearly starts a new request.
-          if (followUp && turnOpen && !content.interrupted && gap < (run.runtime?.silenceMs ?? NOTICE_QUIET_MS)) {
-            run.continuationTurn = utterance
+          if (followUp && turnOpen && !content.interrupted && run.delegationMode === 'engine_first' && !connection.rantLock) {
+            run.overlappingTurn = utterance
+            if (gap < (run.runtime?.silenceMs ?? NOTICE_QUIET_MS)) run.continuationTurn = utterance
           }
+          if (run.playing.size && (spoken || modelText)) rememberPlayback(run, spoken || modelText)
           utteranceEnded = asked = replyNudged = promiseNudged = turnHandled = false
           if (run.delegationMode === 'engine_first') turnInterrupted = false
           spoken = modelText = ''
@@ -1366,9 +1368,21 @@ function createInlineLiveEngine(deps) {
     // IN_PROGRESS means more output may follow, so only IDLE or a bare turnComplete ends a turn.
     const status = content?.interactionStatus
     // A completed *cancelled model turn* does not end the new human sentence.
-    const unfinishedInterruption = content?.interrupted && run.interruptedTurnTimer != null &&
-      run.interruptionHasSpeech && !content.inputTranscription?.finished && !/[.!?]\s*$/.test(state.rantBuffer)
-    if (!unfinishedInterruption && ((content?.turnComplete && status !== 'IN_PROGRESS') || status === 'IDLE')) {
+    const complete = (content?.turnComplete && status !== 'IN_PROGRESS') || status === 'IDLE'
+    const unfinished = !content?.inputTranscription?.finished && !/[.!?]\s*$/.test(state.rantBuffer)
+    const overlapping = run.overlappingTurn === utterance && !asked && state.rantBuffer.trim()
+    const interruptedSpeech = run.interruptedTurnTimer != null && run.interruptionHasSpeech
+    if (complete && unfinished && (overlapping || interruptedSpeech)) {
+      // Only the old model turn ended. Finish this sentence after a quiet gap,
+      // resetting the timer on each new transcription chunk.
+      turnOpen = false
+      run.thinking = false
+      if (!interruptedSpeech) {
+        run.interruptionHasSpeech = true
+        const remaining = Math.max(0, interruptionDelay(run) - (nowImpl() - run.lastInputAt))
+        run.interruptedTurnTimer = setTimeoutImpl(() => recoverInterruptedTurn(run), remaining)
+      }
+    } else if (complete) {
       if (endTurn(run)) {
         if (frame.goAway) rotateWhenQuiet(run, frame.goAway.timeLeft)
         return
@@ -1431,6 +1445,8 @@ function createInlineLiveEngine(deps) {
     if (run.interruptedTurnTimer == null) return false
     clearTimeoutImpl(run.interruptedTurnTimer)
     run.interruptedTurnTimer = null
+    run.overlappingTurn = null
+    utteranceEnded = true
     return delegateEngineTurn(run)
   }
 
@@ -1537,6 +1553,8 @@ function createInlineLiveEngine(deps) {
           }
           closeSocket(run.connection)
         }
+        run.thinking = false
+        run.ackUntil = 0
         run.connection = connection
         const preview = state.previewDataUrl
         if (capture?.run === run && preview.startsWith('data:image/jpeg;base64,')) {
@@ -1583,6 +1601,8 @@ function createInlineLiveEngine(deps) {
 
   // Scheduled refreshes can wait for a sentence to end. Network loss cannot.
   function rotateWhenQuiet(run, timeLeft) {
+    if (live !== run || run.stopping) return Promise.resolve()
+    const pending = run.rotationPending ??= new Promise(resolve => { run.resolveRotation = resolve })
     const seconds = Number.parseFloat(timeLeft)
     const limit = Number.isFinite(seconds) ? Math.max(0, seconds * 1000 - 1500) : 12000
     run.rotateBy = Math.min(run.rotateBy ?? Infinity, nowImpl() + limit)
@@ -1597,14 +1617,23 @@ function createInlineLiveEngine(deps) {
       run.rotateBy = undefined
       return connect(run)
     }
-    return attempt()
+    attempt()
+    return pending
+  }
+
+  function settleRotation(run, result) {
+    clearTimeoutImpl(run.rotateTimer)
+    run.rotateBy = undefined
+    run.resolveRotation?.(result)
+    run.resolveRotation = run.rotationPending = null
   }
 
   function connect(run) {
     if (run.stopping) return Promise.resolve()
-    if (run.connecting) return run.connecting
-    clearTimeoutImpl(run.rotateTimer)
-    run.rotateBy = undefined
+    if (run.connecting) {
+      settleRotation(run, run.connecting)
+      return run.connecting
+    }
     run.connecting = Promise.resolve().then(async () => {
       do {
         if (live !== run || run.stopping) return
@@ -1708,6 +1737,7 @@ function createInlineLiveEngine(deps) {
       publish({ phase: 'error' })
       report('Could not connect to Gemini Live. Check the Gemini configuration and try again.')
     }).finally(() => { run.connecting = null })
+    settleRotation(run, run.connecting)
     return run.connecting
   }
 
@@ -2077,7 +2107,7 @@ function createInlineLiveEngine(deps) {
     if (!run) return Promise.resolve()
     if (run.stopping) return run.stopped
     run.stopping = true
-    clearTimeoutImpl(run.rotateTimer)
+    settleRotation(run)
     run.stopped = stopRun(run)
     return run.stopped
   }

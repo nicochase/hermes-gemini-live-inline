@@ -2434,7 +2434,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.4' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.5' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })
