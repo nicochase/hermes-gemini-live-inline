@@ -40,6 +40,8 @@ const IDLE_STATE = {
   rantLock: false,
   rantBuffer: '',
   rantWordCount: 0,
+  userTranscript: '',
+  modelTranscript: '',
   previewDataUrl: '',
   activeDelegation: null,
   lastError: null,
@@ -198,6 +200,16 @@ const CSS = `
 .gli-rant-count { color: #fbbf24; font-size: 0.6875rem; font-variant-numeric: tabular-nums; }
 .gli-rant-text { max-height: 56px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .gli-error { color: #f87171; overflow-wrap: anywhere; }
+
+.gli-captions {
+  display: flex; flex-direction: column; gap: 3px; max-height: 76px; overflow-y: auto; padding: 6px 8px; border-radius: 8px;
+  background: color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 8%, transparent);
+  font-size: 0.72rem; line-height: 1.35; user-select: text;
+}
+.gli-cap-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gli-cap-who { margin-inline-end: 6px; font-weight: 600; color: var(--ui-text-secondary, #a0a0aa); }
+.gli-cap-who[data-role='agent'] { color: #34d399; }
 
 .gli-glow {
   position: absolute; left: 0; right: 0; bottom: 0; height: 3px; pointer-events: none;
@@ -364,7 +376,7 @@ function getEngine(target = captureTarget()) {
   const { profile: callProfile, connection, sessionId, storedSessionId } = target
   const windowConnection = getWindowConnection()
   callConnection = connection
-  let pinned = sessionId ? { sessionId, storedSessionId, onScreen: true } : null
+  let pinned = sessionId && sessionId !== 'new' ? { sessionId, storedSessionId, onScreen: true } : null
   let lease
   // A user-started call takes the interactive slot instead of queuing behind background dials.
   const dial = { spawnPriority: 'foreground' }
@@ -414,6 +426,22 @@ function getEngine(target = captureTarget()) {
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
     rpc,
+    getPrimarySessionId: () => host.state.activeSessionId?.get(),
+    isSessionBusy: id => Boolean(id && (host.state.busyBySession?.get()?.[id] ||
+      (host.state.focusedSessionId.get() === id && host.state.busy?.get()))),
+    onComposerSession: (id, storedId) => {
+      if (engine !== own) return
+      pinned = { sessionId: id, storedSessionId: storedId, onScreen: true }
+      $callSession.set(pinned)
+    },
+    // Sends through the chat's visible composer. No session id would mean "whichever composer is
+    // active", so it declines instead.
+    submitToComposer: (sessionId, text) => {
+      if (!sessionId || typeof host.composer?.submit !== 'function') return false
+      if (!onCallHost(connection, windowConnection)) return false
+      if (sessionId === 'new' && getFocusedProfile() !== callProfile) return false
+      return Boolean(host.composer.submit(sessionId, text))
+    },
     onStopped: () => lease?.then(({ release }) => release?.(), () => {}),
     getFocusedSessionId: () => {
       // A reconnect or backend restart re-resumes the chat under a new runtime id. LiveStrip and
@@ -450,7 +478,9 @@ function getEngine(target = captureTarget()) {
 
       return voiceSessionId
     },
-    onEvent: (type, listener) => pluginCtx.onEvent(type, listener),
+    onEvent: (type, listener) => pluginCtx.onEvent(type, event => {
+      if (!event.connectionId || !connection || event.connectionId === connection) listener(event)
+    }),
     notify: note => host.notify(typeof note === 'string' ? { kind: 'info', title: PLUGIN_TITLE, message: note } : note),
     onState: next => $state.set({ ...IDLE_STATE, ...next })
   })
@@ -657,6 +687,28 @@ function RantPreview({ text, words }) {
       jsx('div', { className: 'gli-rant-count', children: `${words} ${words === 1 ? 'word' : 'words'} buffered` }),
       jsx('div', { className: 'gli-rant-text', ref: box, children: text })
     ]
+  })
+}
+
+function LiveCaptions({ agentName, modelText, userText }) {
+  const box = useRef(null)
+
+  useEffect(() => {
+    if (box.current) {
+      box.current.scrollTop = box.current.scrollHeight
+    }
+  }, [userText, modelText])
+
+  const line = (role, who, text) =>
+    jsxs('div', {
+      className: 'gli-cap-line',
+      children: [jsx('span', { className: 'gli-cap-who', 'data-role': role, children: who }), text]
+    })
+
+  return jsxs('div', {
+    className: 'gli-captions',
+    ref: box,
+    children: [userText ? line('user', 'You', userText) : null, modelText ? line('agent', agentName, modelText) : null]
   })
 }
 
@@ -1137,6 +1189,8 @@ function LiveStrip() {
   const delegation = delegationLabel(state.activeDelegation)
   const level = state.muted ? 0 : Math.min(1, Math.max(speaking ? 0.3 : 0, state.micLevel || 0))
   const muteLabel = state.muted ? 'Unmute mic' : 'Mute mic'
+  const userText = state.userTranscript?.trim() || ''
+  const modelText = state.modelTranscript?.trim() || ''
 
   const strip = jsxs('div', {
     className: 'gli-strip',
@@ -1260,6 +1314,8 @@ function LiveStrip() {
         ]
       }),
       state.rantLock && state.rantBuffer ? jsx(RantPreview, { text: state.rantBuffer, words: state.rantWordCount }) : null,
+      // Rant Lock shows the buffered words itself.
+      !state.rantLock && (userText || modelText) ? jsx(LiveCaptions, { agentName, modelText, userText }) : null,
       state.lastError ? jsx('div', { className: 'gli-error', role: 'alert', children: message(state.lastError) }) : null,
       jsx('span', {
         'aria-hidden': true,

@@ -32,6 +32,7 @@ const INLINE_LIVE_SOCKET = 'wss://generativelanguage.googleapis.com/ws/google.ai
 const INLINE_LIVE_TOOLS = new Set(['ask_hermes', 'steer_hermes', 'cancel_hermes'])
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
+const INLINE_LIVE_CAPTION_LIMIT = 600
 // A task result waits this long after the user's last transcribed words before it is read.
 const NOTICE_QUIET_MS = 1200
 // Lead before the first chunk of a reply, so a late second chunk does not leave a hole.
@@ -103,7 +104,7 @@ function createInlineMicEncoder(inputRate) {
 
 function createInlineLiveEngine(deps) {
   const {
-    rest, rpc, getFocusedSessionId, getFocusedProfile, createSession, onEvent, notify, onState,
+    rest, rpc, submitToComposer, getFocusedSessionId, getFocusedProfile, createSession, onEvent, notify, onState,
     WebSocketImpl = globalThis.WebSocket,
     navigatorImpl = globalThis.navigator,
     AudioContextImpl = globalThis.AudioContext ?? globalThis.webkitAudioContext,
@@ -118,6 +119,7 @@ function createInlineLiveEngine(deps) {
     screenSource: null, screenSources: { displays: [], windows: [], loading: false, error: null },
     webcamReady: false,
     proactiveVideo: true, rantLock: false, rantBuffer: '', rantWordCount: 0,
+    userTranscript: '', modelTranscript: '',
     previewDataUrl: '', activeDelegation: null, lastError: null,
     model: 'gemini-4-live', voice: '', elapsedSec: 0, micLevel: 0,
   }
@@ -141,6 +143,7 @@ function createInlineLiveEngine(deps) {
   let turnOpen = false
   let turnInterrupted = false
   let turnHandled = false
+  let modelCaptionStarted = false
   // True while the open turn is one reading a task result aloud.
   let readback = false
   let submittedUtterance = -1
@@ -169,8 +172,8 @@ function createInlineLiveEngine(deps) {
     notify?.({ kind: 'error', message })
   }
 
-  function setBuffer(rantBuffer) {
-    publish({ rantBuffer, rantWordCount: rantBuffer.match(/\S+/g)?.length ?? 0 })
+  function setBuffer(rantBuffer, userTranscript = state.userTranscript) {
+    publish({ rantBuffer, rantWordCount: rantBuffer.match(/\S+/g)?.length ?? 0, userTranscript })
   }
 
   function send(connection, frame) {
@@ -188,9 +191,11 @@ function createInlineLiveEngine(deps) {
   }
 
   function clientText(text) {
-    return send(live?.connection, {
+    const sent = send(live?.connection, {
       clientContent: { turns: [{ role: 'user', parts: [{ text }] }], turnComplete: true },
     })
+    if (sent) modelCaptionStarted = false
+    return sent
   }
 
   function taskResult(text) {
@@ -244,17 +249,28 @@ function createInlineLiveEngine(deps) {
   }
 
   // True while another task on this chat still waits for a later turn, so it will report instead.
-  function reportsLater(task) {
+  function reportsLater(task, interrupted) {
     for (const other of tasks) {
-      if (other !== task && other.sessionId === task.sessionId && (!other.accepted || other.awaiting > 1)) return true
+      if (other !== task && other.sessionId === task.sessionId &&
+        (!other.accepted || other.awaiting > 1 || (interrupted && other.verifyComposerTurn))) return true
     }
     return false
   }
 
-  function readTaskEvent(task, event) {
+  function eventAdmission(event) {
+    return event.admission_id ?? event.payload?.admission_id ?? event.payload?.persisted_turn?.submission_id
+  }
+
+  function matchesSession(task, event) {
+    const storedId = event.stored_session_id || event.payload?.stored_session_id
+    return Boolean((task.sessionId && task.sessionId === event.session_id) ||
+      (task.storedSessionId && (task.storedSessionId === event.session_id || task.storedSessionId === storedId)))
+  }
+
+  function readTaskEvent(task, event, confirmed = false) {
     const payload = event.payload ?? {}
-    const admission = payload.admission_id ?? event.admission_id
-    if (task.admission && admission && admission !== task.admission) return
+    const admission = eventAdmission(event)
+    if (!confirmed && task.admission && admission && admission !== task.admission) return
     if (event.type === 'message.delta' || event.type === 'text.delta') {
       task.partial = (task.partial + (payload.text ?? payload.delta ?? '')).slice(0, INLINE_LIVE_RESULT_LIMIT)
       return
@@ -263,6 +279,7 @@ function createInlineLiveEngine(deps) {
       task.partial = ''
       return
     }
+    const interrupted = payload.status === 'interrupted'
     // A prompt Hermes queued behind a running turn ends on that turn's completion first.
     task.awaiting -= 1
     if (task.awaiting > 0) {
@@ -274,22 +291,99 @@ function createInlineLiveEngine(deps) {
     const text = payload.text || payload.output || payload.error || task.partial
     // One turn answers every ask it absorbed (a redirect or steer): speak it once. A turn cut
     // short for a queued follow-up stays quiet; the follow-up's answer is the one to speak.
-    const quiet = reported.has(event) || (failed && reportsLater(task))
+    const quiet = reported.has(event) || (failed && reportsLater(task, interrupted))
     if (!quiet) reported.add(event)
     finishTask(task, failed ? 'error' : 'done',
       typeof text === 'string' && text ? text : failed ? 'Hermes stopped before finishing.' : 'Hermes finished.', quiet)
   }
 
-  const unsubscribe = onEvent?.('*', event => {
-    if (!['message.start', 'message.delta', 'message.complete', 'message.completed',
-      'text.delta', 'turn.completed', 'run.completed', 'run.failed'].includes(event?.type)) return
-    for (const task of tasks) {
-      const matchesStored = task.storedSessionId &&
-        (event.session_id === task.storedSessionId || event.stored_session_id === task.storedSessionId)
-      if (event.session_id !== task.sessionId && !matchesStored) continue
-      if (task.accepted) readTaskEvent(task, event)
-      else if (task.events.length < 128 || event.type !== 'message.delta') task.events.push(event)
+  function bindComposerSession(task, sessionId, storedSessionId) {
+    task.awaitingNewSession = false
+    task.sessionId = sessionId
+    task.storedSessionId = storedSessionId || task.storedSessionId
+    if (task.generation) {
+      task.generation.createdSessionId = task.generation.focusedSessionId = sessionId
+      task.generation.storedSessionId = task.storedSessionId
+      deps.onComposerSession?.(sessionId, task.storedSessionId)
     }
+  }
+
+  // A composer claim has no turn id. A queued input and a steer into the current turn
+  // look identical until the gateway identifies the user rows that produced the reply.
+  async function confirmComposerTurn(task, event, partial) {
+    const payload = event.payload ?? {}
+    const receipt = payload.persisted_turn
+    const ids = receipt?.user_row_ids ?? (receipt?.user_row_id != null ? [receipt.user_row_id] : [])
+    const sessionId = event.session_id
+    const history = await rpc('session.history', { session_id: sessionId }, 2000)
+    if (!tasks.has(task) || disposed || (!task.awaitingNewSession && !matchesSession(task, event))) return
+    const rows = history?.messages ?? []
+    let users
+    if (ids.length) {
+      users = rows.filter(row => ids.includes(row.row_id))
+    } else {
+      // Older completions lack row ids. Use the last exchange only if the saved answer
+      // matches this very completion; a late history read might already show another turn.
+      const last = rows.at(-1)
+      if (last?.role !== 'assistant' || !payload.text || last.text !== payload.text) return
+      users = []
+      for (let i = rows.length - 2; i >= 0 && rows[i].role === 'user'; --i) users.push(rows[i])
+    }
+    if (!users.some(row => row.role === 'user' && row.text?.trim() === task.composerText)) return
+    if (task.awaitingNewSession) bindComposerSession(task, sessionId, event.stored_session_id || payload.stored_session_id)
+    task.partial = partial
+    readTaskEvent(task, event, true)
+  }
+
+  function receiveTaskEvent(task, event) {
+    const payload = event.payload ?? {}
+    const sessionId = event.session_id
+    const storedId = event.stored_session_id || payload.stored_session_id
+    const profile = event.profile ?? payload.profile
+    if (profile && task.profile && profile !== task.profile) return
+    if (task.awaitingNewSession) {
+      if (!sessionId || sessionId === 'new') return
+      if (task.storedSessionId && storedId && task.storedSessionId !== storedId) return
+      const primaryId = deps.getPrimarySessionId?.()
+      if (primaryId && primaryId !== sessionId && primaryId !== storedId) return
+    } else if (!matchesSession(task, event)) return
+    if (!task.accepted) {
+      if (task.events.length < 128 || event.type !== 'message.delta') task.events.push(event)
+      return
+    }
+    if (event.type === 'session.info') {
+      if (!task.composerText || !Array.isArray(payload.pending_submissions)) return
+      const entry = payload.pending_submissions.find(row => (row.user ?? row.text)?.trim() === task.composerText && row.admission_id)
+      if (entry) {
+        if (task.awaitingNewSession) {
+          bindComposerSession(task, sessionId, storedId)
+          task.verifyComposerTurn = true
+        }
+        task.admission = entry.admission_id
+      }
+      return
+    }
+    if (task.awaitingNewSession || task.verifyComposerTurn) {
+      const admission = eventAdmission(event)
+      if (!task.admission || !admission || task.admission !== admission) {
+        if (!task.awaitingNewSession && ['message.start', 'message.delta', 'text.delta'].includes(event.type)) {
+          readTaskEvent(task, event)
+        } else if (event.type === 'message.complete' || event.type === 'message.completed') {
+          const partial = task.partial
+          task.partial = ''
+          void confirmComposerTurn(task, event, partial).catch(() => {})
+        }
+        return
+      }
+    }
+    readTaskEvent(task, event)
+  }
+
+  const unsubscribe = onEvent?.('*', event => {
+    if (event?.replayed) return
+    if (!['session.info', 'message.start', 'message.delta', 'message.complete', 'message.completed',
+      'text.delta', 'turn.completed', 'run.completed', 'run.failed'].includes(event?.type)) return
+    for (const task of tasks) receiveTaskEvent(task, event)
   })
 
   function createChat(run) {
@@ -307,10 +401,13 @@ function createInlineLiveEngine(deps) {
   }
 
   function callSession(run) {
-    if (!run) return getFocusedSessionId()
+    if (!run) {
+      const sessionId = getFocusedSessionId()
+      return sessionId === 'new' ? null : sessionId
+    }
     if (run.profileFields.profile === profileFields().profile) {
       const sessionId = getFocusedSessionId()
-      if (sessionId) run.focusedSessionId = sessionId
+      if (sessionId && sessionId !== 'new') run.focusedSessionId = sessionId
     }
     return run.focusedSessionId || run.pinnedSessionId || run.createdSessionId
   }
@@ -336,6 +433,22 @@ function createInlineLiveEngine(deps) {
     })
   }
 
+  function acceptTask(task, transcript, turn, admission) {
+    const { generation } = task
+    // Server transcription can continue while the gateway acknowledges. Keep the new suffix.
+    if ((!live || !generation || live === generation) && state.rantBuffer.startsWith(transcript)) {
+      setBuffer(state.rantBuffer.slice(transcript.length))
+    }
+    submittedUtterance = turn
+    task.admission = admission
+    task.accepted = true
+    for (const event of task.events) {
+      if (!tasks.has(task)) break
+      receiveTaskEvent(task, event)
+    }
+    task.events = []
+  }
+
   async function submitTask(args, { frame, visualMode, generation } = {}, fromTool = false) {
     let transcript = state.rantBuffer
     const brief = typeof args.request === 'string' ? args.request : ''
@@ -351,13 +464,36 @@ function createInlineLiveEngine(deps) {
     const task = {
       id: `voice-${++taskNumber}`, summary: (brief.trim() || transcript.trim()).slice(0, 160),
       accepted: false, awaiting: 1, events: [], partial: '', sessionId: null,
-      storedSessionId: generation?.storedSessionId || '',
+      storedSessionId: generation?.storedSessionId || '', generation,
     }
     const turn = utterance
     latestTask = task
     tasks.add(task)
     updateTask(task, 'running')
     try {
+      if (!frame && typeof submitToComposer === 'function') {
+        const existingSession = callSession(generation)
+        const baseText = transcript.trim() ? transcript : brief.trim()
+        const submitText = visual.trim() ? `${baseText}\n\n[Visual context: ${visual.trim()}]` : baseText
+        const address = generation?.storedSessionId || existingSession || 'new'
+        const chatWasRunning = Boolean(existingSession) && Array.from(tasks).some(other =>
+          other.accepted && other.sessionId === existingSession)
+        task.composerText = submitText.trim()
+        task.events = []
+        task.sessionId = existingSession || null
+        // The composer can emit events synchronously. Buffer them until it claims the submit.
+        task.awaitingNewSession = !task.sessionId
+        task.profile = generation ? generation.profileFields.profile : profileFields().profile
+        task.verifyComposerTurn = chatWasRunning || Boolean(deps.isSessionBusy?.(existingSession))
+        let claimed = false
+        try { claimed = Boolean(submitToComposer(address, submitText)) } catch { claimed = false }
+        if (claimed) {
+          acceptTask(task, transcript, turn)
+          return
+        }
+        task.awaitingNewSession = task.verifyComposerTurn = false
+        task.composerText = ''
+      }
       task.sessionId = callSession(generation) || await createChat(generation)
       if (!task.sessionId) throw new Error('No Hermes chat')
       if (disposed || (generation && live !== generation)) {
@@ -422,18 +558,7 @@ function createInlineLiveEngine(deps) {
       // or by queueing it behind that turn: then two completions arrive and the second is ours.
       task.awaiting = !steered && reply?.status === 'queued' && !reply?.admission_id ? 2 : 1
 
-      // Server transcription can continue while the gateway acknowledges. Keep the new suffix.
-      if ((!live || !generation || live === generation) && state.rantBuffer.startsWith(transcript)) {
-        setBuffer(state.rantBuffer.slice(transcript.length))
-      }
-      submittedUtterance = turn
-      task.admission = reply?.admission_id
-      task.accepted = true
-      for (const event of task.events) {
-        if (!tasks.has(task)) break
-        readTaskEvent(task, event)
-      }
-      task.events = []
+      acceptTask(task, transcript, turn, reply?.admission_id)
     } catch {
       finishTask(task, 'error', 'Hermes could not accept the request. The transcript is still available.')
       report('Could not submit to Hermes. Your transcript is still available.')
@@ -508,6 +633,10 @@ function createInlineLiveEngine(deps) {
       ? Array.from(tasks).find(entry => entry.id === args.delegation_id)
       : Array.from(tasks).at(-1)
     if (disposed) return
+    if (task?.accepted && !task.sessionId) {
+      taskResult('The new chat is still opening. Try again once the request appears.')
+      return
+    }
     if (!task?.accepted) {
       // The earlier task already finished, so a correction is a new request, not a lost one.
       if (name === 'steer_hermes' && typeof args.message === 'string' && args.message.trim()) {
@@ -672,12 +801,14 @@ function createInlineLiveEngine(deps) {
       const input = content.inputTranscription?.text
       if (typeof input === 'string' && input.length) {
         run.lastInputAt = nowImpl()
-        if (utteranceEnded && !run.finishInputSettle && !run.finishDirectTurn && input.trim()) {
+        const newUtterance = utteranceEnded && !run.finishInputSettle && !run.finishDirectTurn && input.trim()
+        if (newUtterance) {
           utterance += 1
           utteranceEnded = asked = replyNudged = promiseNudged = false
           spoken = modelText = ''
         }
-        setBuffer(state.rantBuffer + input)
+        const caption = newUtterance || !state.userTranscript ? input.trimStart() : state.userTranscript + input
+        setBuffer(state.rantBuffer + input, caption.slice(-INLINE_LIVE_CAPTION_LIMIT))
       }
       if (content.interrupted) {
         flushAudio(run)
@@ -689,6 +820,7 @@ function createInlineLiveEngine(deps) {
         utteranceEnded = true
         asked = replyNudged = promiseNudged = false
         spoken = modelText = ''
+        if (state.modelTranscript) publish({ modelTranscript: '' })
       } else {
         if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
         else if (content.turnComplete) run.thinking = false
@@ -703,8 +835,12 @@ function createInlineLiveEngine(deps) {
             try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
           }
         }
-        if (typeof content.outputTranscription?.text === 'string') {
-          spoken += content.outputTranscription.text
+        const output = content.outputTranscription?.text
+        if (typeof output === 'string' && output.length) {
+          spoken += output
+          const caption = modelCaptionStarted ? state.modelTranscript + output : output.trimStart()
+          modelCaptionStarted = true
+          publish({ modelTranscript: caption.slice(-INLINE_LIVE_CAPTION_LIMIT) })
         }
       }
     }
@@ -733,6 +869,7 @@ function createInlineLiveEngine(deps) {
   }
 
   function openTurn() {
+    if (!turnOpen) modelCaptionStarted = false
     turnOpen = true
     turnHandled = false
     turnInterrupted = false
@@ -1244,7 +1381,8 @@ function createInlineLiveEngine(deps) {
     }
     audioPaused = false
     const voice = typeof opts.voice === 'string' ? opts.voice.trim() : ''
-    const pinnedSessionId = (typeof opts.sessionId === 'string' && opts.sessionId.trim()) || getFocusedSessionId() || ''
+    const sessionId = (typeof opts.sessionId === 'string' && opts.sessionId.trim()) || getFocusedSessionId()
+    const pinnedSessionId = sessionId && sessionId !== 'new' ? sessionId : ''
     const storedSessionId = (typeof opts.storedSessionId === 'string' && opts.storedSessionId.trim()) || ''
     const run = {
       resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
@@ -1262,6 +1400,7 @@ function createInlineLiveEngine(deps) {
     spoken = modelText = ''
     publish({
       active: true, phase: 'connecting', elapsedSec: 0, lastError: null,
+      userTranscript: '', modelTranscript: '',
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactiveVideo ?? true,
       videoMode: run.videoMode ?? 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
@@ -1319,7 +1458,8 @@ function createInlineLiveEngine(deps) {
     run.silentGain?.disconnect()
     stopTracks(run.micStream)
     flushAudio(run)
-    publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0 })
+    publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0,
+      userTranscript: '', modelTranscript: '' })
     // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
     void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
@@ -1373,6 +1513,8 @@ const IDLE_STATE = {
   rantLock: false,
   rantBuffer: '',
   rantWordCount: 0,
+  userTranscript: '',
+  modelTranscript: '',
   previewDataUrl: '',
   activeDelegation: null,
   lastError: null,
@@ -1531,6 +1673,16 @@ const CSS = `
 .gli-rant-count { color: #fbbf24; font-size: 0.6875rem; font-variant-numeric: tabular-nums; }
 .gli-rant-text { max-height: 56px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .gli-error { color: #f87171; overflow-wrap: anywhere; }
+
+.gli-captions {
+  display: flex; flex-direction: column; gap: 3px; max-height: 76px; overflow-y: auto; padding: 6px 8px; border-radius: 8px;
+  background: color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 8%, transparent);
+  font-size: 0.72rem; line-height: 1.35; user-select: text;
+}
+.gli-cap-line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.gli-cap-who { margin-inline-end: 6px; font-weight: 600; color: var(--ui-text-secondary, #a0a0aa); }
+.gli-cap-who[data-role='agent'] { color: #34d399; }
 
 .gli-glow {
   position: absolute; left: 0; right: 0; bottom: 0; height: 3px; pointer-events: none;
@@ -1697,7 +1849,7 @@ function getEngine(target = captureTarget()) {
   const { profile: callProfile, connection, sessionId, storedSessionId } = target
   const windowConnection = getWindowConnection()
   callConnection = connection
-  let pinned = sessionId ? { sessionId, storedSessionId, onScreen: true } : null
+  let pinned = sessionId && sessionId !== 'new' ? { sessionId, storedSessionId, onScreen: true } : null
   let lease
   // A user-started call takes the interactive slot instead of queuing behind background dials.
   const dial = { spawnPriority: 'foreground' }
@@ -1747,6 +1899,22 @@ function getEngine(target = captureTarget()) {
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
     rpc,
+    getPrimarySessionId: () => host.state.activeSessionId?.get(),
+    isSessionBusy: id => Boolean(id && (host.state.busyBySession?.get()?.[id] ||
+      (host.state.focusedSessionId.get() === id && host.state.busy?.get()))),
+    onComposerSession: (id, storedId) => {
+      if (engine !== own) return
+      pinned = { sessionId: id, storedSessionId: storedId, onScreen: true }
+      $callSession.set(pinned)
+    },
+    // Sends through the chat's visible composer. No session id would mean "whichever composer is
+    // active", so it declines instead.
+    submitToComposer: (sessionId, text) => {
+      if (!sessionId || typeof host.composer?.submit !== 'function') return false
+      if (!onCallHost(connection, windowConnection)) return false
+      if (sessionId === 'new' && getFocusedProfile() !== callProfile) return false
+      return Boolean(host.composer.submit(sessionId, text))
+    },
     onStopped: () => lease?.then(({ release }) => release?.(), () => {}),
     getFocusedSessionId: () => {
       // A reconnect or backend restart re-resumes the chat under a new runtime id. LiveStrip and
@@ -1783,7 +1951,9 @@ function getEngine(target = captureTarget()) {
 
       return voiceSessionId
     },
-    onEvent: (type, listener) => pluginCtx.onEvent(type, listener),
+    onEvent: (type, listener) => pluginCtx.onEvent(type, event => {
+      if (!event.connectionId || !connection || event.connectionId === connection) listener(event)
+    }),
     notify: note => host.notify(typeof note === 'string' ? { kind: 'info', title: PLUGIN_TITLE, message: note } : note),
     onState: next => $state.set({ ...IDLE_STATE, ...next })
   })
@@ -1990,6 +2160,28 @@ function RantPreview({ text, words }) {
       jsx('div', { className: 'gli-rant-count', children: `${words} ${words === 1 ? 'word' : 'words'} buffered` }),
       jsx('div', { className: 'gli-rant-text', ref: box, children: text })
     ]
+  })
+}
+
+function LiveCaptions({ agentName, modelText, userText }) {
+  const box = useRef(null)
+
+  useEffect(() => {
+    if (box.current) {
+      box.current.scrollTop = box.current.scrollHeight
+    }
+  }, [userText, modelText])
+
+  const line = (role, who, text) =>
+    jsxs('div', {
+      className: 'gli-cap-line',
+      children: [jsx('span', { className: 'gli-cap-who', 'data-role': role, children: who }), text]
+    })
+
+  return jsxs('div', {
+    className: 'gli-captions',
+    ref: box,
+    children: [userText ? line('user', 'You', userText) : null, modelText ? line('agent', agentName, modelText) : null]
   })
 }
 
@@ -2470,6 +2662,8 @@ function LiveStrip() {
   const delegation = delegationLabel(state.activeDelegation)
   const level = state.muted ? 0 : Math.min(1, Math.max(speaking ? 0.3 : 0, state.micLevel || 0))
   const muteLabel = state.muted ? 'Unmute mic' : 'Mute mic'
+  const userText = state.userTranscript?.trim() || ''
+  const modelText = state.modelTranscript?.trim() || ''
 
   const strip = jsxs('div', {
     className: 'gli-strip',
@@ -2593,6 +2787,8 @@ function LiveStrip() {
         ]
       }),
       state.rantLock && state.rantBuffer ? jsx(RantPreview, { text: state.rantBuffer, words: state.rantWordCount }) : null,
+      // Rant Lock shows the buffered words itself.
+      !state.rantLock && (userText || modelText) ? jsx(LiveCaptions, { agentName, modelText, userText }) : null,
       state.lastError ? jsx('div', { className: 'gli-error', role: 'alert', children: message(state.lastError) }) : null,
       jsx('span', {
         'aria-hidden': true,
