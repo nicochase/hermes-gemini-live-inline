@@ -1664,3 +1664,31 @@ test('a question that starts with an acknowledgement word still gets a reply rem
     await h.engine.stop()
   }
 })
+
+test('a correction after the task finished becomes a new ask instead of being dropped', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Draft the invite.')
+  h.tool('ask_hermes', { request: 'Draft the invite' }, 'draft')
+  await h.advance(450)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Drafted.' } })
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1200)
+  h.input("I don't like the note, make it one line.")
+  h.tool('steer_hermes', { message: 'Shorten the note to one line' }, 'steer')
+  await h.advance(1000)
+  assert.deepEqual(h.calls.filter(call => call.method === 'prompt.submit').map(call => call.params.text),
+    ['Draft the invite.', "I don't like the note, make it one line."])
+  assert.equal(clientTexts(h.socket).some(text => text.includes('No active Hermes delegation')), false)
+})
+
+test('a paraphrased repeat of an ask already sent for the same words is not submitted again', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Draft it and show me before we send it.')
+  h.tool('ask_hermes', { request: 'Draft the follow up calendar invite for Zach Hannah and Fred on December 23rd' }, 'one')
+  await h.advance(450)
+  h.tool('ask_hermes', { request: 'Draft a calendar invite for a follow-up meeting on December 23rd with Zach, Hannah, and Fred' }, 'two')
+  await h.advance(1000)
+  assert.equal(h.calls.filter(call => call.method === 'prompt.submit').length, 1)
+})

@@ -41,6 +41,7 @@ const ACKNOWLEDGEMENT = /^(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?
 const ACKNOWLEDGEMENT_PREFIX = /^\s*(?:(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?right|sounds good|perfect|nice|yes|yeah|no|nope|sure)\b[\s,.!]*)+/i
 // A result waits at most this long for the user to go quiet, so steady room noise cannot hold it.
 const NOTICE_MAX_WAIT_MS = 6000
+const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'from', 'about', 'what', 'their', 'there', 'please', 'can', 'you', 'your', 'our', 'his', 'her', 'them', 'they', 'into', 'any', 'all', 'are', 'was', 'were', 'will', 'would', 'should', 'could', 'have', 'has', 'had', 'does', 'did', 'not', 'but', 'also', 'just', 'then', 'than', 'its', 'it', 'user', 'users'])
 const WANTS_ANSWER = /\?|^\s*(?:(?:so|and|but|okay|ok|um|uh|wait|well|like),?\s+)*(?:what|why|how|when|where|who|which|is|are|was|were|do|does|did|can|could|would|will|should|have|has|tell|show|give|send|check|find|make|get|put|go|let(?!['’]s talk)|pull|open|draft|explain|walk|i\s+(?:need|want|['’]d\s+like)|you(?:['’]re|\s+are)\s+not)\b/i
 const INLINE_LIVE_VIDEO_MODES = ['off', 'screen', 'webcam']
 const INLINE_LIVE_DEFAULT_VIDEO_FPS = 1
@@ -60,7 +61,7 @@ function buildVerbatimPrompt(rantBuffer = '', brief = '', visualContext = '') {
 }
 
 function detectUnfiredPromise(text) {
-  return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|draft|present|message|text|email|bring\s+(?:it|that|them|those|up)|show\s+(?:you|them)\s+(?:the|those|that|it|them|your|his|her|their)\b|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn|draft|present|messag|email|bring)ing)\b|\b(?:checking|pulling|updating|sending|drafting|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text)
+  return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|draft|present|message|text|email|ensure|remember|bring\s+(?:it|that|them|those|up)|show\s+(?:you|them)\s+(?:the|those|that|it|them|your|his|her|their)\b|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn|draft|present|messag|email|bring)ing)\b|\b(?:checking|pulling|updating|sending|drafting|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text) || /\bfrom now on\b/i.test(text)
 }
 
 function isBusyAdmission(issue) {
@@ -148,6 +149,7 @@ function createInlineLiveEngine(deps) {
   const tasks = new Set()
   const notices = []
   const noticeTimes = []
+  const askedBriefs = []
   let deliverTimer = null
   const reported = new WeakSet()
   const idleWaiters = []
@@ -318,6 +320,22 @@ function createInlineLiveEngine(deps) {
     return rest(profile ? `/status?profile=${encodeURIComponent(profile)}` : '/status', { method: 'GET' })
   }
 
+  function contentWords(text) {
+    return new Set((text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).filter(word => !STOP_WORDS.has(word)))
+  }
+
+  // True when this brief mostly repeats one already sent for the same utterance.
+  function repeatsEarlierAsk(brief) {
+    const words = contentWords(brief)
+    if (!words.size) return false
+    return askedBriefs.some(entry => {
+      if (entry.utterance !== utterance || !entry.words.size) return false
+      let shared = 0
+      for (const word of words) if (entry.words.has(word)) shared += 1
+      return shared >= 3 && shared / Math.min(words.size, entry.words.size) >= 0.6
+    })
+  }
+
   async function submitTask(args, { frame, visualMode, generation } = {}, fromTool = false) {
     let transcript = state.rantBuffer
     const brief = typeof args.request === 'string' ? args.request : ''
@@ -326,6 +344,10 @@ function createInlineLiveEngine(deps) {
       if (fromTool) taskResult('No Hermes request was provided.')
       return
     }
+    // The model re-calling ask_hermes with its own paraphrase after this utterance was already
+    // sent verbatim would make Hermes do the same work twice.
+    if (fromTool && !transcript.trim() && repeatsEarlierAsk(brief)) return
+    if (brief.trim()) askedBriefs.push({ utterance, words: contentWords(brief) })
     const task = {
       id: `voice-${++taskNumber}`, summary: (brief.trim() || transcript.trim()).slice(0, 160),
       accepted: false, awaiting: 1, events: [], partial: '', sessionId: null,
@@ -485,8 +507,14 @@ function createInlineLiveEngine(deps) {
     const task = args.delegation_id
       ? Array.from(tasks).find(entry => entry.id === args.delegation_id)
       : Array.from(tasks).at(-1)
-    if (disposed || !task?.accepted) {
-      taskResult('No active Hermes delegation for that request.')
+    if (disposed) return
+    if (!task?.accepted) {
+      // The earlier task already finished, so a correction is a new request, not a lost one.
+      if (name === 'steer_hermes' && typeof args.message === 'string' && args.message.trim()) {
+        await beginSubmit({ request: args.message, visual_context: args.visual_context }, { generation: live }, true)
+      } else if (name !== 'steer_hermes') {
+        taskResult('Nothing is running in Hermes right now.')
+      }
       return
     }
     try {

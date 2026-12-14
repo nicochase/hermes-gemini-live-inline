@@ -752,7 +752,10 @@ in this call, or for a plain question about what is visible on screen or camera.
 delegate. Never say you lack access; ask Hermes.
 - Questions about the work itself are work questions, even when the chat history seems to answer \
 them: where things stand, why something is blocked or late, whether something is ready, what \
-Hermes or another agent or person did or said, and what happens next. Call ask_hermes for them.""",
+Hermes or another agent or person did or said, and what happens next. Call ask_hermes for them.
+- Feedback, corrections and standing instructions are work too: changes to something Hermes made \
+("I don't like the note, make it shorter"), and how you should work from now on. Pass them to \
+Hermes in the user's words; never just promise to remember.""",
     "balanced": """\
 Delegating (balanced):
 - For any task, action, file, check, log, draft or send, and anything about the user's own work, \
