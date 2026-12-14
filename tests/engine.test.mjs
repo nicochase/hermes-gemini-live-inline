@@ -466,9 +466,10 @@ test('in balanced mode a missing transcript falls back to the brief and streams 
   emit('message.delta', { text: fullReply.slice(1000) })
   emit('message.complete', { status: 'complete' })
   await h.advance(1200)
-  assert.deepEqual(clientTexts(h.socket), [
-    `[Task result — speak this answer clearly and faithfully to the user]:\n${fullReply.trim().slice(0, 2000)}`,
-  ])
+  const [summary] = clientTexts(h.socket)
+  assert.match(summary, /^\[Spoken summary/)
+  assert.ok(summary.split(']:\n')[1].length <= 2000)
+  assert.match(summary, /details in chat/)
 })
 
 test('fresh asks queue in order during admission while a repeated call ID submits once', async t => {
@@ -3101,3 +3102,30 @@ for (const method of ['automatic', 'tool']) {
     })
   }
 }
+
+test('streaming a long result preserves the opening and final approval question exactly once', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Check the room price.')
+  h.tool('ask_hermes', { request: 'Check the room price.' })
+  await h.advance(450)
+  const emit = (type, payload) => h.event({ type, session_id: 'focused-chat', payload })
+  const result = 'Friday at 9:30 is open. Nothing booked.\n' + '- Review the agenda.\n'.repeat(400) +
+    'Should I book the room for $25 or keep it online?'
+  for (let i = 0; i < result.length; i += 13) emit('message.delta', { text: result.slice(i, i + 13) })
+  emit('message.complete', { status: 'complete' })
+  await h.advance(1200)
+  const texts = clientTexts(h.socket)
+  assert.equal(texts.length, 1)
+  assert.match(texts[0], /^\[Spoken summary.*40 words.*\nFriday at 9:30 is open\. Nothing booked\./)
+  assert.equal(texts[0].match(/details in chat/g)?.length, 1)
+  assert.match(texts[0], /Should I book the room for \$25 or keep it online\?$/)
+})
+
+test('a short bulleted list gets a spoken summary even below the word threshold', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Options:\n- Online\n- In person\nWhich works?' } })
+  await h.advance(1200)
+  assert.match(clientTexts(h.socket)[0], /^\[Spoken summary.*\nOptions:[\s\S]*Which works\?$/)
+})

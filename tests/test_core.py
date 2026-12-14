@@ -669,9 +669,9 @@ def test_register_adds_cli_command():
 
 # ── result policy and log_all_turns ─────────────────────────────────────────────────────────────
 
-def test_result_policy_is_verbatim_and_still_delegates():
+def test_result_policy_summarizes_long_replies_and_still_delegates():
     text = _text(core.build_setup())
-    for needle in ('starting "[Task result"', "ALWAYS speak it", "keep every name, number",
+    for needle in ('starting "[Task result"', 'starting "[Spoken summary"', "at most 40 words", "approval requirements",
                    "No lead-in or filler", "call ask_hermes in the SAME turn",
                    "follow-up action still goes through ask_hermes"):
         assert needle in text
@@ -680,10 +680,9 @@ def test_result_policy_is_verbatim_and_still_delegates():
 @pytest.mark.parametrize("mode", core.DELEGATION_MODES)
 def test_result_policy_separates_acceptance_receipts_from_replies(mode):
     text = _text(core.build_setup(delegation_mode=mode))
-    assert ('A tool response like {"status": "accepted"} only means Hermes received the request and is '
-            "working on it — never treat it as a finished result.") in text
-    assert ('A message starting "[Task result" is Hermes\'s completed reply, the same one the user sees '
-            "in the chat. ALWAYS speak it faithfully as soon as it arrives.") in text
+    assert 'A pending tool response is only a receipt.' in text
+    assert 'a short completed reply. Give the answer directly.' in text
+    assert 'Do not summarize it' not in text
     assert "(or a tool response)" not in text
 
 
