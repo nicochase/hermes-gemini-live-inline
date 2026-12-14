@@ -1188,14 +1188,17 @@ def _live_chat(session_id: str) -> tuple[Any, Optional[dict[str, Any]]]:
 
 
 def log_voice_turn(session_id: Any, user_text: Any, assistant_text: Any,
-                   profile: Any = None) -> dict[str, Any]:
+                   profile: Any = None, stored_session_id: Any = None) -> dict[str, Any]:
     """Append one spoken turn the voice answered itself to the chat's transcript.
 
     ``session_id`` is an open chat's runtime id or a stored id. An open chat is written to its
-    own profile, and gets its row first if voice is all it has had. Delegated turns are already
+    own profile, and gets its row first if voice is all it has had. ``stored_session_id`` names
+    the same chat in ``state.db`` for a backend that does not hold it open (the Desktop request
+    follows focus, so it can reach another backend than the chat's). Delegated turns are already
     logged by Hermes, so the client only sends direct ones. Failures come back as ``{"ok": False, "error": ...}``; ``logged`` counts the rows written.
     """
     session_id = session_id.strip() if isinstance(session_id, str) else ""
+    stored_session_id = stored_session_id.strip() if isinstance(stored_session_id, str) else ""
     turns = [(role, text.strip()) for role, text in (("user", user_text), ("assistant", assistant_text))
              if isinstance(text, str) and text.strip()]
     if not session_id:
@@ -1216,6 +1219,8 @@ def log_voice_turn(session_id: Any, user_text: Any, assistant_text: Any,
             if chat is not None:
                 session_id = chat["session_key"]
                 gateway._ensure_session_db_row(chat)  # no-op once the row exists
+            elif stored_session_id:
+                session_id = stored_session_id
             path = get_hermes_home() / "state.db"
             missing = {"ok": False, "logged": 0, "error": "That chat is not saved yet."}
             if not path.is_file():  # opening would create an empty store

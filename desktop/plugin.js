@@ -53,6 +53,14 @@ function detectUnfiredPromise(text) {
   return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn)ing)\b|\b(?:checking|pulling|updating|sending|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text)
 }
 
+function isBusyAdmission(issue) {
+  const busy = /(?:^|[\W_])(?:4009|busy|already[\s_-]+running|in[\s_-]+progress|mid[\s_-]?turn)(?=$|[\W_])/i
+  const detail = issue?.error
+  return [issue, issue?.code, issue?.message, issue?.reason, issue?.status, issue?.outcome,
+    detail, detail?.code, detail?.message, detail?.reason].some(value =>
+    (typeof value === 'string' || typeof value === 'number') && busy.test(value))
+}
+
 // Integrate the input over each output sample's time window. Carry the fractional
 // sample and the partial window across callbacks so 44.1 kHz streams do not drift.
 function createInlineMicEncoder(inputRate) {
@@ -121,6 +129,8 @@ function createInlineLiveEngine(deps) {
   let modelText = ''
   const tasks = new Set()
   const notices = []
+  const reported = new WeakSet()
+  const idleWaiters = []
 
   function getState() {
     return { ...state, activeDelegation: state.activeDelegation && { ...state.activeDelegation } }
@@ -175,10 +185,19 @@ function createInlineLiveEngine(deps) {
     }
   }
 
-  function finishTask(task, status, text) {
+  function finishTask(task, status, text, quiet = false) {
     if (!tasks.delete(task)) return
     updateTask(task, status)
-    taskResult(text)
+    if (!quiet) taskResult(text)
+    if (!tasks.size) for (const resolve of idleWaiters.splice(0)) resolve()
+  }
+
+  // True while another task on this chat still waits for a later turn, so it will report instead.
+  function reportsLater(task) {
+    for (const other of tasks) {
+      if (other !== task && other.sessionId === task.sessionId && (!other.accepted || other.awaiting > 1)) return true
+    }
+    return false
   }
 
   function readTaskEvent(task, event) {
@@ -193,18 +212,30 @@ function createInlineLiveEngine(deps) {
       task.partial = ''
       return
     }
+    // A prompt Hermes queued behind a running turn ends on that turn's completion first.
+    task.awaiting -= 1
+    if (task.awaiting > 0) {
+      task.partial = ''
+      return
+    }
     const failed = event.type === 'run.failed' ||
       ['error', 'failed', 'cancelled', 'interrupted', 'unknown', 'rejected'].includes(payload.status)
     const text = payload.text || payload.output || payload.error || task.partial
+    // One turn answers every ask it absorbed (a redirect or steer): speak it once. A turn cut
+    // short for a queued follow-up stays quiet; the follow-up's answer is the one to speak.
+    const quiet = reported.has(event) || (failed && reportsLater(task))
+    if (!quiet) reported.add(event)
     finishTask(task, failed ? 'error' : 'done',
-      typeof text === 'string' && text ? text : failed ? 'Hermes stopped before finishing.' : 'Hermes finished.')
+      typeof text === 'string' && text ? text : failed ? 'Hermes stopped before finishing.' : 'Hermes finished.', quiet)
   }
 
   const unsubscribe = onEvent?.('*', event => {
     if (!['message.start', 'message.delta', 'message.complete', 'message.completed',
-      'text.delta', 'run.completed', 'run.failed'].includes(event?.type)) return
+      'text.delta', 'turn.completed', 'run.completed', 'run.failed'].includes(event?.type)) return
     for (const task of tasks) {
-      if (event.session_id !== task.sessionId) continue
+      const matchesStored = task.storedSessionId &&
+        (event.session_id === task.storedSessionId || event.stored_session_id === task.storedSessionId)
+      if (event.session_id !== task.sessionId && !matchesStored) continue
       if (task.accepted) readTaskEvent(task, event)
       else if (task.events.length < 128 || event.type !== 'message.delta') task.events.push(event)
     }
@@ -226,8 +257,11 @@ function createInlineLiveEngine(deps) {
 
   function callSession(run) {
     if (!run) return getFocusedSessionId()
-    if (run.profileFields.profile === profileFields().profile) run.focusedSessionId = getFocusedSessionId()
-    return run.focusedSessionId || run.createdSessionId
+    if (run.profileFields.profile === profileFields().profile) {
+      const sessionId = getFocusedSessionId()
+      if (sessionId) run.focusedSessionId = sessionId
+    }
+    return run.focusedSessionId || run.pinnedSessionId || run.createdSessionId
   }
 
   function getStatus() {
@@ -235,14 +269,18 @@ function createInlineLiveEngine(deps) {
     return rest(profile ? `/status?profile=${encodeURIComponent(profile)}` : '/status', { method: 'GET' })
   }
 
-  async function submitTask(args, { frame, visualMode, generation } = {}) {
+  async function submitTask(args, { frame, visualMode, generation } = {}, fromTool = false) {
     let transcript = state.rantBuffer
     const brief = typeof args.request === 'string' ? args.request : ''
     const visual = typeof args.visual_context === 'string' ? args.visual_context : ''
-    if (!transcript.trim() && !brief.trim()) return
+    if (!transcript.trim() && !brief.trim()) {
+      if (fromTool) taskResult('No Hermes request was provided.')
+      return
+    }
     const task = {
       id: `voice-${++taskNumber}`, summary: (brief.trim() || transcript.trim()).slice(0, 160),
-      accepted: false, events: [], partial: '', sessionId: null,
+      accepted: false, awaiting: 1, events: [], partial: '', sessionId: null,
+      storedSessionId: generation?.storedSessionId || '',
     }
     const turn = utterance
     latestTask = task
@@ -284,11 +322,34 @@ function createInlineLiveEngine(deps) {
       params.text = transcript.trim() ? transcript : brief.trim()
       const voiceContext = buildVerbatimPrompt('', brief, context)
       if (voiceContext) params.voice_context = voiceContext
-      const reply = await rpc('prompt.submit', params, 30000)
-      if (reply?.error || reply?.voice_stopped || reply?.outcome === 'rejected' ||
-        ['error', 'failed', 'rejected', 'unknown', 'cancelled'].includes(reply?.status)) {
+      // Events seen while the frame attached belong to an earlier turn of this chat.
+      task.events = []
+      let reply
+      try {
+        reply = await rpc('prompt.submit', params, 30000)
+      } catch (error) {
+        if (!isBusyAdmission(error)) throw error
+        reply = error
+      }
+      const rejected = reply?.error || reply?.voice_stopped || reply?.outcome === 'rejected' ||
+        ['error', 'failed', 'rejected', 'unknown', 'cancelled'].includes(reply?.status)
+      const admitted = reply?.admission_id || ['started', 'queued', 'accepted'].includes(reply?.status)
+      let steered = false
+      if ((rejected || !admitted) && isBusyAdmission(reply)) {
+        if (disposed || (generation && live !== generation)) {
+          tasks.delete(task)
+          updateTask(task, 'error')
+          return
+        }
+        reply = await rpc('session.steer', { session_id: task.sessionId, text: params.text }, 15000)
+        if (reply?.error || reply?.status === 'rejected') throw new Error('Hermes did not accept the steer')
+        steered = true
+      } else if (rejected) {
         throw new Error('Hermes did not admit the prompt')
       }
+      // Hermes answers a busy chat by folding the ask into the running turn (redirected, steered)
+      // or by queueing it behind that turn: then two completions arrive and the second is ours.
+      task.awaiting = !steered && reply?.status === 'queued' && !reply?.admission_id ? 2 : 1
 
       // Server transcription can continue while the gateway acknowledges. Keep the new suffix.
       if ((!live || !generation || live === generation) && state.rantBuffer.startsWith(transcript)) {
@@ -329,15 +390,17 @@ function createInlineLiveEngine(deps) {
   }
 
   function beginSubmit(args, options, waitForInput = false) {
-    if (submitting) return submitting
+    if (submitting && !waitForInput) return submitting
     // Take the lock before calling deps, which may synchronously emit an event.
-    submitting = Promise.resolve().then(async () => {
+    const ready = submitting?.catch(() => {}) ?? Promise.resolve()
+    const submission = ready.then(async () => {
       const run = options?.generation
       if (disposed || (run && live !== run)) return
       if (waitForInput) await settleInput(run)
-      if (!disposed && (!run || live === run)) await submitTask(args, options)
-    }).finally(() => { submitting = null })
-    return submitting
+      if (!disposed && (!run || live === run)) await submitTask(args, options, waitForInput)
+    }).finally(() => { if (submitting === submission) submitting = null })
+    submitting = submission
+    return submission
   }
 
   function finishRant(rant, submission) {
@@ -414,8 +477,8 @@ function createInlineLiveEngine(deps) {
     for (const { name, args = {} } of fresh) {
       if (name !== 'ask_hermes') {
         void controlTask(name, args ?? {})
-      } else if (!submitting && submittedUtterance !== utterance) {
-        const rant = pendingRant
+      } else {
+        const rant = pendingRant?.timer !== undefined ? pendingRant : null
         const options = rant ? { ...rant, frame: rant.frame || state.previewDataUrl } : { generation: connection.run }
         const submission = beginSubmit(args ?? {}, options, true)
         if (rant) finishRant(rant, submission)
@@ -446,6 +509,7 @@ function createInlineLiveEngine(deps) {
     if (audioPaused || !ctx) return
     const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0))
     if (bytes.length < 2) return
+    if (ctx.state === 'suspended') void Promise.resolve(ctx.resume?.()).catch(() => {})
     const pcm = new DataView(bytes.buffer)
     const buffer = ctx.createBuffer(1, bytes.length >> 1, INLINE_LIVE_PLAYBACK_RATE)
     const samples = buffer.getChannelData(0)
@@ -487,9 +551,12 @@ function createInlineLiveEngine(deps) {
       sessionId ||= run.createdSessionId || await run.session
       if (!sessionId && (userText.match(/\S+/g)?.length ?? 0) >= 3) sessionId = await createChat(run)
       if (!sessionId) return
+      // ctx.rest follows focus, so the backend answering may not hold the open chat. The stored
+      // id still finds it in that profile's state.db.
+      const stored = run.storedSessionId && sessionId !== run.createdSessionId ? { stored_session_id: run.storedSessionId } : {}
       await rest('/log-turn', {
         method: 'POST',
-        body: { session_id: sessionId, ...run.profileFields, user_text: userText, assistant_text: assistantText },
+        body: { session_id: sessionId, ...stored, ...run.profileFields, user_text: userText, assistant_text: assistantText },
       })
     } catch { /* chat logging is best-effort */ }
   }
@@ -498,10 +565,10 @@ function createInlineLiveEngine(deps) {
     if (run.finishDirectTurn || asked || pendingRant || submittedUtterance === utterance) return
     const sessionId = callSession(run)
     const timer = setTimeoutImpl(() => run.finishDirectTurn(), 300)
-    run.finishDirectTurn = () => {
+    run.finishDirectTurn = (cancel = false) => {
       clearTimeoutImpl(timer)
       run.finishDirectTurn = null
-      if (asked || pendingRant || submittedUtterance === utterance) return
+      if (cancel || asked || pendingRant || submittedUtterance === utterance) return
       const userText = state.rantBuffer.trim()
       const assistantText = spoken.trim()
       if (!userText && !assistantText) return
@@ -533,24 +600,32 @@ function createInlineLiveEngine(deps) {
         }
         setBuffer(state.rantBuffer + input)
       }
-      if (content.interrupted) flushAudio(run)
-      if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
-      else if (content.turnComplete || content.interrupted) run.thinking = false
-      else if (content.modelTurn || content.outputTranscription) run.thinking = true
-      for (const part of content.modelTurn?.parts ?? []) {
-        if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
-        if (!content.interrupted && part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
-          try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
+      if (content.interrupted) {
+        flushAudio(run)
+        run.thinking = false
+        run.finishDirectTurn?.(true)
+        utteranceEnded = true
+        asked = nudged = false
+        spoken = modelText = ''
+      } else {
+        if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
+        else if (content.turnComplete) run.thinking = false
+        else if (content.modelTurn || content.outputTranscription) run.thinking = true
+        for (const part of content.modelTurn?.parts ?? []) {
+          if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
+          if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
+            try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
+          }
         }
-      }
-      if (typeof content.outputTranscription?.text === 'string') {
-        spoken += content.outputTranscription.text
+        if (typeof content.outputTranscription?.text === 'string') {
+          spoken += content.outputTranscription.text
+        }
       }
     }
 
     if (Array.isArray(frame.toolCall?.functionCalls)) handleTools(connection, frame.toolCall.functionCalls)
 
-    if (content?.turnComplete || content?.interactionStatus === 'IDLE') {
+    if (!content?.interrupted && (content?.turnComplete || content?.interactionStatus === 'IDLE')) {
       utteranceEnded = true
       if (!asked && !nudged && state.rantBuffer.trim() && detectUnfiredPromise(spoken || modelText)) {
         nudged = clientText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
@@ -629,7 +704,7 @@ function createInlineLiveEngine(deps) {
   }
 
   async function recentHistory(run) {
-    const sessionId = callSession(run)
+    const sessionId = run.pinnedSessionId
     if (!sessionId) return null
     let timer
     const deadline = new Promise(resolve => {
@@ -638,7 +713,7 @@ function createInlineLiveEngine(deps) {
     })
     try {
       const response = await Promise.race([rpc('session.history', { session_id: sessionId }, 2000), deadline])
-      if (sessionId !== getFocusedSessionId() || !Array.isArray(response?.messages)) return null
+      if (live !== run || !Array.isArray(response?.messages)) return null
       const history = []
       for (let i = response.messages.length - 1; i >= 0 && history.length < 12; i--) {
         const row = response.messages[i]
@@ -1023,9 +1098,12 @@ function createInlineLiveEngine(deps) {
     }
     audioPaused = false
     const voice = typeof opts.voice === 'string' ? opts.voice.trim() : ''
+    const pinnedSessionId = (typeof opts.sessionId === 'string' && opts.sessionId.trim()) || getFocusedSessionId() || ''
+    const storedSessionId = (typeof opts.storedSessionId === 'string' && opts.storedSessionId.trim()) || ''
     const run = {
       resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
+      pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       voice: voice || undefined,
       proactiveVideo: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
       rantLock: opts.rantLock === undefined ? undefined : Boolean(opts.rantLock),
@@ -1057,6 +1135,18 @@ function createInlineLiveEngine(deps) {
     await run.starting
   }
 
+  function tasksSettled() {
+    if (!tasks.size) return Promise.resolve()
+    return new Promise(resolve => {
+      const timer = setTimeoutImpl(done, 900000)
+      function done() {
+        clearTimeoutImpl(timer)
+        resolve()
+      }
+      idleWaiters.push(done)
+    })
+  }
+
   async function stop() {
     audioPaused = false
     const run = live
@@ -1084,7 +1174,8 @@ function createInlineLiveEngine(deps) {
     stopTracks(run.micStream)
     flushAudio(run)
     publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0 })
-    void Promise.resolve(run.logging).finally(() => deps.onStopped?.())
+    // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
+    void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
       try { await ctx?.close() } catch { /* already closed */ }
     }))
@@ -1107,6 +1198,7 @@ function createInlineLiveEngine(deps) {
     }
     unsubscribe?.()
     tasks.clear()
+    for (const resolve of idleWaiters.splice(0)) resolve()
     notices.length = 0
     void stop()
   }
@@ -1174,13 +1266,14 @@ const CSS = `
 
 .gli-quick {
   --popover-surface: var(--ui-bg-elevated, #14142e);
-  z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 300px; max-width: calc(100vw - 16px);
+  z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 288px; max-width: calc(100vw - 16px);
   max-height: var(--radix-popover-content-available-height); overflow-y: auto;
   padding: 10px; border-radius: 12px; background: var(--ui-bg-elevated, #14142e); color: var(--ui-text-primary, #f2f2f2);
   border: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 14%, transparent);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .35); font-size: 0.75rem; line-height: 1.35;
 }
 .gli-quick > * { flex: 0 0 auto; }
+.gli-select-content { width: 224px; min-width: 180px; max-width: min(248px, calc(100vw - 32px)); max-height: 220px; }
 .gli-quick-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .gli-quick-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .gli-quick-row > .gli-quick-select { flex: 1; min-width: 0; }
@@ -1328,6 +1421,10 @@ const CSS = `
 
 const NAME_FALLBACKS = { default: 'Hermes' }
 
+// SelectContent only has a minimum width. Inline, so it wins over the app's utility classes.
+const QUICK_SELECT_STYLE = { width: 224, minWidth: 180, maxWidth: 'min(248px, calc(100vw - 32px))', maxHeight: 220 }
+const SETTINGS_SELECT_STYLE = { maxWidth: 'min(320px, calc(100vw - 32px))', maxHeight: 260 }
+
 // Google's prebuilt voices and their tones, as in core.py CURATED_VOICES.
 const PRESET_VOICES = [
   ['Zephyr', 'Bright'], ['Puck', 'Upbeat'], ['Charon', 'Informative'], ['Kore', 'Firm'], ['Fenrir', 'Excitable'],
@@ -1342,6 +1439,8 @@ const $state = atom(IDLE_STATE)
 const $profiles = atom([])
 // The bot the current call was started with. Its key, voice and name hold for the whole call.
 const $callProfile = atom('')
+// The chat the call is pinned to: { sessionId, storedSessionId, onScreen }, or null on a fresh draft.
+const $callSession = atom(null)
 const $noConnection = atom(null)
 
 let callConnection = null
@@ -1363,7 +1462,30 @@ function getFocusedProfile() {
 }
 
 function getFocusedConnection() {
-  return host.state.focusedSessionOwner?.get()?.connectionId || host.state.connectionId?.get() || null
+  return host.state.focusedSessionOwner?.get()?.connectionId || getWindowConnection()
+}
+
+function getWindowConnection() {
+  return host.state.connectionId?.get() || null
+}
+
+// False once a request would reach another machine: the window switched servers, or ctx.rest would
+// follow the focused chat elsewhere. Focus on a terminal or another tile of the same host is fine.
+function onCallHost(connection, windowConnection) {
+  const differs = (from, to) => Boolean(from && to && from !== to)
+
+  return !differs(windowConnection, getWindowConnection()) && !differs(connection, getFocusedConnection())
+}
+
+// Read at click time: pressing inside a tile focuses it first. The host gives composer.actions no
+// composer session today, so the focused chat stands in for it.
+function captureTarget(composer) {
+  return {
+    sessionId: composer?.sessionId || host.state.focusedSessionId.get() || null,
+    storedSessionId: composer?.storedSessionId || host.state.focusedStoredSessionId?.get() || null,
+    profile: getFocusedProfile(),
+    connection: getFocusedConnection()
+  }
 }
 
 // An explicit ?profile= wins over the focused chat's profile that ctx.rest would otherwise add.
@@ -1415,7 +1537,7 @@ function botName(profile, rows) {
     .join(' ')
 }
 
-function getEngine() {
+function getEngine(target = captureTarget()) {
   if (engine?.getState().active) {
     return engine
   }
@@ -1423,46 +1545,91 @@ function getEngine() {
   // A new call gets a fresh transcript, camera selection and draft session.
   engine?.dispose()
   let voiceSessionId = ''
-  const callProfile = getFocusedProfile()
-  const connection = getFocusedConnection()
+  const { profile: callProfile, connection, sessionId, storedSessionId } = target
+  const windowConnection = getWindowConnection()
   callConnection = connection
+  let pinned = sessionId ? { sessionId, storedSessionId, onScreen: true } : null
   let lease
-  async function openRoute() {
-    let route = callProfile
-    if (connection) {
-      const routes = await host.profileRoutes()
-      route = routes.find(row => row.connectionId === connection && row.profile === callProfile)
-      if (!route) throw new Error('The call profile is unavailable.')
+  // A user-started call takes the interactive slot instead of queuing behind background dials.
+  const dial = { spawnPriority: 'foreground' }
+  async function findRoute() {
+    let routes
+    try {
+      routes = await host.profileRoutes()
+    } catch (error) {
+      if (connection) throw error
+      return callProfile
     }
-    return { route, release: await host.retainProfile?.(route) }
+    const matches = routes.filter(row => row.profile === callProfile || row.targetProfile === callProfile)
+    const exact = matches.filter(row => row.connectionId === connection)
+    const found = exact.find(row => row.profile === callProfile) || exact[0]
+    if (found) return found
+    // A local route stands in only for a local call, never for a remote one.
+    const local = !connection || connection === 'local' ? matches.filter(row => row.mode === 'local') : []
+    if (local.length === 1) return local[0]
+    if (!connection) return callProfile
+    throw new Error('The call profile is unavailable.')
+  }
+  async function openRoute() {
+    const route = await findRoute()
+    return { route, release: await host.retainProfile?.(route, dial) }
   }
   async function rpc(method, params, timeoutMs) {
     if (!host.requestProfile) return host.request(method, params, timeoutMs)
     lease ??= openRoute().catch(error => { lease = null; throw error })
     const { route } = await lease
-    return host.requestProfile(route, method, params, timeoutMs)
+    return host.requestProfile(route, method, params, timeoutMs, dial)
   }
   $callProfile.set(callProfile)
+  $callSession.set(pinned)
   void loadProfiles()
-  engine = createInlineLiveEngine({
-    getFocusedProfile: () => getFocusedConnection() === connection ? getFocusedProfile() : '',
+  const own = createInlineLiveEngine({
+    getFocusedProfile: () => {
+      if (pinned) return callProfile
+      return onCallHost(connection, windowConnection) ? getFocusedProfile() : ''
+    },
     rest: async (path, opts) => {
       if (path === '/session') {
         const starting = engine
         await settingsQueue
         if (starting !== engine || !starting?.getState().active) throw new Error('The call has ended.')
       }
-      if (getFocusedConnection() !== connection) throw new Error('The call connection is no longer focused.')
+      if (!onCallHost(connection, windowConnection)) throw new Error('The call connection is no longer focused.')
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
     rpc,
     onStopped: () => lease?.then(({ release }) => release?.(), () => {}),
-    getFocusedSessionId: () => host.state.focusedSessionId.get(),
+    getFocusedSessionId: () => {
+      // A reconnect or backend restart re-resumes the chat under a new runtime id. LiveStrip and
+      // focus both name it by the stored id; take the newest runtime id from either.
+      if (engine === own && $callSession.get()) {
+        pinned = $callSession.get()
+      }
+
+      const focusedStored = host.state.focusedStoredSessionId?.get()
+      const focusedId = host.state.focusedSessionId.get()
+
+      if (pinned?.storedSessionId && focusedStored === pinned.storedSessionId && focusedId && focusedId !== pinned.sessionId) {
+        pinned = { ...pinned, sessionId: focusedId }
+
+        if (engine === own) {
+          $callSession.set(pinned)
+        }
+      }
+
+      return pinned?.sessionId || focusedId
+    },
     // Voice started on a fresh draft still needs a session for delegated work to run in.
     createSession: async () => {
       if (!voiceSessionId) {
         const created = await rpc('session.create', { profile: callProfile }, 30000)
         voiceSessionId = (created && created.session_id) || ''
+
+        // No composer shows this new chat, so the strip stays where the draft was.
+        if (voiceSessionId && engine === own) {
+          pinned = { sessionId: voiceSessionId, storedSessionId: null, onScreen: false }
+          $callSession.set(pinned)
+        }
       }
 
       return voiceSessionId
@@ -1471,30 +1638,31 @@ function getEngine() {
     notify: note => host.notify(typeof note === 'string' ? { kind: 'info', title: PLUGIN_TITLE, message: note } : note),
     onState: next => $state.set({ ...IDLE_STATE, ...next })
   })
+  engine = own
 
   return engine
 }
 
 // Every control routes through here so a rejected engine call surfaces as a toast.
-async function run(action) {
+async function run(action, target) {
   haptic('tap')
 
   try {
-    await action(getEngine())
+    await action(getEngine(target))
   } catch (error) {
     fail(error)
   }
 }
 
-function toggleCall() {
+function toggleCall(target = captureTarget()) {
   activePreview?.stop()
   return run(async live => {
     if ($state.get().active) {
       await live.stop()
     } else {
-      await live.start()
+      await live.start({ sessionId: target.sessionId, storedSessionId: target.storedSessionId })
     }
-  })
+  }, target)
 }
 
 function whenLive(action) {
@@ -1556,6 +1724,7 @@ function TriggerButton() {
   const owner = useValue(host.state.focusedSessionOwner || $noConnection)
   const windowConnection = useValue(host.state.connectionId || $noConnection)
   const connection = owner?.connectionId || windowConnection
+  const composer = useComposerSession()
   const [open, setOpen] = useState(false)
   const label = active ? 'End Gemini 4 Live' : 'Start Gemini 4 Live voice and vision'
   const close = () => setOpen(false)
@@ -1574,7 +1743,7 @@ function TriggerButton() {
           'data-live': active ? '' : undefined,
           onClick: () => {
             close()
-            void toggleCall()
+            void toggleCall(captureTarget(composer))
           },
           type: 'button',
           children: liveIcon()
@@ -1879,8 +2048,9 @@ function useVoicePreview() {
 let settingsQueue = Promise.resolve()
 
 function postSettings(profile, patch, connection) {
+  const windowConnection = getWindowConnection()
   const sent = settingsQueue.then(async () => {
-    if (connection !== getFocusedConnection()) throw new Error('The settings connection is no longer focused.')
+    if (!onCallHost(connection, windowConnection)) throw new Error('The settings connection is no longer focused.')
     const result = await pluginCtx.rest(withProfile('/settings', profile), {
       method: 'POST',
       body: { profile, ...patch }
@@ -2020,7 +2190,8 @@ function VideoFeed({ frame, mirrored, stream }) {
 function LiveStrip() {
   const state = useValue($state)
   const focused = useValue(host.state.focusedSessionId)
-  const { sessionId } = useComposerSession()
+  const { sessionId, storedSessionId } = useComposerSession()
+  const callSession = useValue($callSession)
   const callProfile = useValue($callProfile)
   const agentName = botName(callProfile || 'default', useValue($profiles))
   // '', 'source' or 'voice': only one picker is ever open.
@@ -2034,9 +2205,23 @@ function LiveStrip() {
   const opener = useRef(null)
   const dismissedOutside = useRef(false)
 
-  // Split view mounts one composer per tile; the strip follows the focused one, as the voice does.
-  const visible = state.active && !(focused && sessionId !== focused)
+  // Split view mounts one composer per tile; the strip stays on the call's chat wherever focus goes.
+  // A call started on a fresh draft has no composer to stay on, so it follows focus.
+  const ownsCall = callSession?.onScreen
+    ? sessionId === callSession.sessionId ||
+      Boolean(storedSessionId && storedSessionId === callSession.storedSessionId)
+    : !(focused && sessionId !== focused)
+  const visible = state.active && ownsCall
   const videoOn = state.active && state.videoMode !== 'off'
+
+  // The call's tile was re-resumed under a new runtime id: send the next ask to that one.
+  useEffect(() => {
+    const call = $callSession.get()
+
+    if (state.active && call?.storedSessionId && storedSessionId === call.storedSessionId && sessionId && sessionId !== call.sessionId) {
+      $callSession.set({ ...call, sessionId })
+    }
+  }, [state.active, sessionId, storedSessionId, callSession])
 
   useEffect(() => {
     if (!visible) {
@@ -2431,6 +2616,7 @@ function Choice({ hint, label, onChange, options, value }) {
       children: [
         jsx(SelectTrigger, { 'aria-label': label, className: 'gli-control', children: jsx(SelectValue, {}) }),
         jsx(SelectContent, {
+          style: SETTINGS_SELECT_STYLE,
           children: shown.map(([option, text]) =>
             jsx(SelectItem, { value: String(option), children: text }, String(option))
           )
@@ -2779,6 +2965,7 @@ function SettingsPage() {
             children: [
               jsx(SelectTrigger, { 'aria-label': 'Profile', className: 'gli-profile', children: jsx(SelectValue, {}) }),
               jsx(SelectContent, {
+                style: SETTINGS_SELECT_STYLE,
                 children: options.map(entry =>
                   jsx(
                     SelectItem,
@@ -2893,6 +3080,7 @@ function SettingsPage() {
                     children: [
                       jsx(SelectTrigger, { 'aria-label': 'Voice', className: 'gli-voice-select', children: jsx(SelectValue, {}) }),
                       jsx(SelectContent, {
+                        style: SETTINGS_SELECT_STYLE,
                         children: [...voices, [CUSTOM_VOICE, 'Custom voice...']].map(([id, text]) =>
                           jsx(SelectItem, { value: id, children: text }, id)
                         )
@@ -3100,7 +3288,8 @@ function QuickSettingsMenu({ close, connection, profile }) {
 
   useEffect(() => {
     const started = ++generation.current
-    const current = () => started === generation.current && connection === getFocusedConnection()
+    const windowConnection = getWindowConnection()
+    const current = () => started === generation.current && onCallHost(connection, windowConnection)
 
     if (!$profiles.get().length) {
       void loadProfiles()
@@ -3230,6 +3419,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
               jsx(SelectTrigger, { 'aria-label': 'Voice', className: 'gli-quick-select', children: jsx(SelectValue, {}) }),
               jsx(SelectContent, {
                 className: 'gli-select-content',
+                style: QUICK_SELECT_STYLE,
                 children: [...voiceOptions(listed, [form.voice])].map(([id, { name, tone }]) =>
                   jsx(SelectItem, { value: id, children: [name, tone].filter(Boolean).join(' · ') }, id)
                 )
@@ -3336,6 +3526,7 @@ export default {
       $state.set(IDLE_STATE)
       $profiles.set([])
       $callProfile.set('')
+      $callSession.set(null)
       style.remove()
     })
 

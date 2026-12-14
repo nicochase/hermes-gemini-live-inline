@@ -23,6 +23,14 @@ function detectUnfiredPromise(text) {
   return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn)ing)\b|\b(?:checking|pulling|updating|sending|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text)
 }
 
+function isBusyAdmission(issue) {
+  const busy = /(?:^|[\W_])(?:4009|busy|already[\s_-]+running|in[\s_-]+progress|mid[\s_-]?turn)(?=$|[\W_])/i
+  const detail = issue?.error
+  return [issue, issue?.code, issue?.message, issue?.reason, issue?.status, issue?.outcome,
+    detail, detail?.code, detail?.message, detail?.reason].some(value =>
+    (typeof value === 'string' || typeof value === 'number') && busy.test(value))
+}
+
 // Integrate the input over each output sample's time window. Carry the fractional
 // sample and the partial window across callbacks so 44.1 kHz streams do not drift.
 function createInlineMicEncoder(inputRate) {
@@ -91,6 +99,8 @@ function createInlineLiveEngine(deps) {
   let modelText = ''
   const tasks = new Set()
   const notices = []
+  const reported = new WeakSet()
+  const idleWaiters = []
 
   function getState() {
     return { ...state, activeDelegation: state.activeDelegation && { ...state.activeDelegation } }
@@ -145,10 +155,19 @@ function createInlineLiveEngine(deps) {
     }
   }
 
-  function finishTask(task, status, text) {
+  function finishTask(task, status, text, quiet = false) {
     if (!tasks.delete(task)) return
     updateTask(task, status)
-    taskResult(text)
+    if (!quiet) taskResult(text)
+    if (!tasks.size) for (const resolve of idleWaiters.splice(0)) resolve()
+  }
+
+  // True while another task on this chat still waits for a later turn, so it will report instead.
+  function reportsLater(task) {
+    for (const other of tasks) {
+      if (other !== task && other.sessionId === task.sessionId && (!other.accepted || other.awaiting > 1)) return true
+    }
+    return false
   }
 
   function readTaskEvent(task, event) {
@@ -163,18 +182,30 @@ function createInlineLiveEngine(deps) {
       task.partial = ''
       return
     }
+    // A prompt Hermes queued behind a running turn ends on that turn's completion first.
+    task.awaiting -= 1
+    if (task.awaiting > 0) {
+      task.partial = ''
+      return
+    }
     const failed = event.type === 'run.failed' ||
       ['error', 'failed', 'cancelled', 'interrupted', 'unknown', 'rejected'].includes(payload.status)
     const text = payload.text || payload.output || payload.error || task.partial
+    // One turn answers every ask it absorbed (a redirect or steer): speak it once. A turn cut
+    // short for a queued follow-up stays quiet; the follow-up's answer is the one to speak.
+    const quiet = reported.has(event) || (failed && reportsLater(task))
+    if (!quiet) reported.add(event)
     finishTask(task, failed ? 'error' : 'done',
-      typeof text === 'string' && text ? text : failed ? 'Hermes stopped before finishing.' : 'Hermes finished.')
+      typeof text === 'string' && text ? text : failed ? 'Hermes stopped before finishing.' : 'Hermes finished.', quiet)
   }
 
   const unsubscribe = onEvent?.('*', event => {
     if (!['message.start', 'message.delta', 'message.complete', 'message.completed',
-      'text.delta', 'run.completed', 'run.failed'].includes(event?.type)) return
+      'text.delta', 'turn.completed', 'run.completed', 'run.failed'].includes(event?.type)) return
     for (const task of tasks) {
-      if (event.session_id !== task.sessionId) continue
+      const matchesStored = task.storedSessionId &&
+        (event.session_id === task.storedSessionId || event.stored_session_id === task.storedSessionId)
+      if (event.session_id !== task.sessionId && !matchesStored) continue
       if (task.accepted) readTaskEvent(task, event)
       else if (task.events.length < 128 || event.type !== 'message.delta') task.events.push(event)
     }
@@ -196,8 +227,11 @@ function createInlineLiveEngine(deps) {
 
   function callSession(run) {
     if (!run) return getFocusedSessionId()
-    if (run.profileFields.profile === profileFields().profile) run.focusedSessionId = getFocusedSessionId()
-    return run.focusedSessionId || run.createdSessionId
+    if (run.profileFields.profile === profileFields().profile) {
+      const sessionId = getFocusedSessionId()
+      if (sessionId) run.focusedSessionId = sessionId
+    }
+    return run.focusedSessionId || run.pinnedSessionId || run.createdSessionId
   }
 
   function getStatus() {
@@ -205,14 +239,18 @@ function createInlineLiveEngine(deps) {
     return rest(profile ? `/status?profile=${encodeURIComponent(profile)}` : '/status', { method: 'GET' })
   }
 
-  async function submitTask(args, { frame, visualMode, generation } = {}) {
+  async function submitTask(args, { frame, visualMode, generation } = {}, fromTool = false) {
     let transcript = state.rantBuffer
     const brief = typeof args.request === 'string' ? args.request : ''
     const visual = typeof args.visual_context === 'string' ? args.visual_context : ''
-    if (!transcript.trim() && !brief.trim()) return
+    if (!transcript.trim() && !brief.trim()) {
+      if (fromTool) taskResult('No Hermes request was provided.')
+      return
+    }
     const task = {
       id: `voice-${++taskNumber}`, summary: (brief.trim() || transcript.trim()).slice(0, 160),
-      accepted: false, events: [], partial: '', sessionId: null,
+      accepted: false, awaiting: 1, events: [], partial: '', sessionId: null,
+      storedSessionId: generation?.storedSessionId || '',
     }
     const turn = utterance
     latestTask = task
@@ -254,11 +292,34 @@ function createInlineLiveEngine(deps) {
       params.text = transcript.trim() ? transcript : brief.trim()
       const voiceContext = buildVerbatimPrompt('', brief, context)
       if (voiceContext) params.voice_context = voiceContext
-      const reply = await rpc('prompt.submit', params, 30000)
-      if (reply?.error || reply?.voice_stopped || reply?.outcome === 'rejected' ||
-        ['error', 'failed', 'rejected', 'unknown', 'cancelled'].includes(reply?.status)) {
+      // Events seen while the frame attached belong to an earlier turn of this chat.
+      task.events = []
+      let reply
+      try {
+        reply = await rpc('prompt.submit', params, 30000)
+      } catch (error) {
+        if (!isBusyAdmission(error)) throw error
+        reply = error
+      }
+      const rejected = reply?.error || reply?.voice_stopped || reply?.outcome === 'rejected' ||
+        ['error', 'failed', 'rejected', 'unknown', 'cancelled'].includes(reply?.status)
+      const admitted = reply?.admission_id || ['started', 'queued', 'accepted'].includes(reply?.status)
+      let steered = false
+      if ((rejected || !admitted) && isBusyAdmission(reply)) {
+        if (disposed || (generation && live !== generation)) {
+          tasks.delete(task)
+          updateTask(task, 'error')
+          return
+        }
+        reply = await rpc('session.steer', { session_id: task.sessionId, text: params.text }, 15000)
+        if (reply?.error || reply?.status === 'rejected') throw new Error('Hermes did not accept the steer')
+        steered = true
+      } else if (rejected) {
         throw new Error('Hermes did not admit the prompt')
       }
+      // Hermes answers a busy chat by folding the ask into the running turn (redirected, steered)
+      // or by queueing it behind that turn: then two completions arrive and the second is ours.
+      task.awaiting = !steered && reply?.status === 'queued' && !reply?.admission_id ? 2 : 1
 
       // Server transcription can continue while the gateway acknowledges. Keep the new suffix.
       if ((!live || !generation || live === generation) && state.rantBuffer.startsWith(transcript)) {
@@ -299,15 +360,17 @@ function createInlineLiveEngine(deps) {
   }
 
   function beginSubmit(args, options, waitForInput = false) {
-    if (submitting) return submitting
+    if (submitting && !waitForInput) return submitting
     // Take the lock before calling deps, which may synchronously emit an event.
-    submitting = Promise.resolve().then(async () => {
+    const ready = submitting?.catch(() => {}) ?? Promise.resolve()
+    const submission = ready.then(async () => {
       const run = options?.generation
       if (disposed || (run && live !== run)) return
       if (waitForInput) await settleInput(run)
-      if (!disposed && (!run || live === run)) await submitTask(args, options)
-    }).finally(() => { submitting = null })
-    return submitting
+      if (!disposed && (!run || live === run)) await submitTask(args, options, waitForInput)
+    }).finally(() => { if (submitting === submission) submitting = null })
+    submitting = submission
+    return submission
   }
 
   function finishRant(rant, submission) {
@@ -384,8 +447,8 @@ function createInlineLiveEngine(deps) {
     for (const { name, args = {} } of fresh) {
       if (name !== 'ask_hermes') {
         void controlTask(name, args ?? {})
-      } else if (!submitting && submittedUtterance !== utterance) {
-        const rant = pendingRant
+      } else {
+        const rant = pendingRant?.timer !== undefined ? pendingRant : null
         const options = rant ? { ...rant, frame: rant.frame || state.previewDataUrl } : { generation: connection.run }
         const submission = beginSubmit(args ?? {}, options, true)
         if (rant) finishRant(rant, submission)
@@ -416,6 +479,7 @@ function createInlineLiveEngine(deps) {
     if (audioPaused || !ctx) return
     const bytes = Uint8Array.from(atob(data), char => char.charCodeAt(0))
     if (bytes.length < 2) return
+    if (ctx.state === 'suspended') void Promise.resolve(ctx.resume?.()).catch(() => {})
     const pcm = new DataView(bytes.buffer)
     const buffer = ctx.createBuffer(1, bytes.length >> 1, INLINE_LIVE_PLAYBACK_RATE)
     const samples = buffer.getChannelData(0)
@@ -457,9 +521,12 @@ function createInlineLiveEngine(deps) {
       sessionId ||= run.createdSessionId || await run.session
       if (!sessionId && (userText.match(/\S+/g)?.length ?? 0) >= 3) sessionId = await createChat(run)
       if (!sessionId) return
+      // ctx.rest follows focus, so the backend answering may not hold the open chat. The stored
+      // id still finds it in that profile's state.db.
+      const stored = run.storedSessionId && sessionId !== run.createdSessionId ? { stored_session_id: run.storedSessionId } : {}
       await rest('/log-turn', {
         method: 'POST',
-        body: { session_id: sessionId, ...run.profileFields, user_text: userText, assistant_text: assistantText },
+        body: { session_id: sessionId, ...stored, ...run.profileFields, user_text: userText, assistant_text: assistantText },
       })
     } catch { /* chat logging is best-effort */ }
   }
@@ -468,10 +535,10 @@ function createInlineLiveEngine(deps) {
     if (run.finishDirectTurn || asked || pendingRant || submittedUtterance === utterance) return
     const sessionId = callSession(run)
     const timer = setTimeoutImpl(() => run.finishDirectTurn(), 300)
-    run.finishDirectTurn = () => {
+    run.finishDirectTurn = (cancel = false) => {
       clearTimeoutImpl(timer)
       run.finishDirectTurn = null
-      if (asked || pendingRant || submittedUtterance === utterance) return
+      if (cancel || asked || pendingRant || submittedUtterance === utterance) return
       const userText = state.rantBuffer.trim()
       const assistantText = spoken.trim()
       if (!userText && !assistantText) return
@@ -503,24 +570,32 @@ function createInlineLiveEngine(deps) {
         }
         setBuffer(state.rantBuffer + input)
       }
-      if (content.interrupted) flushAudio(run)
-      if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
-      else if (content.turnComplete || content.interrupted) run.thinking = false
-      else if (content.modelTurn || content.outputTranscription) run.thinking = true
-      for (const part of content.modelTurn?.parts ?? []) {
-        if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
-        if (!content.interrupted && part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
-          try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
+      if (content.interrupted) {
+        flushAudio(run)
+        run.thinking = false
+        run.finishDirectTurn?.(true)
+        utteranceEnded = true
+        asked = nudged = false
+        spoken = modelText = ''
+      } else {
+        if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
+        else if (content.turnComplete) run.thinking = false
+        else if (content.modelTurn || content.outputTranscription) run.thinking = true
+        for (const part of content.modelTurn?.parts ?? []) {
+          if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
+          if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
+            try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
+          }
         }
-      }
-      if (typeof content.outputTranscription?.text === 'string') {
-        spoken += content.outputTranscription.text
+        if (typeof content.outputTranscription?.text === 'string') {
+          spoken += content.outputTranscription.text
+        }
       }
     }
 
     if (Array.isArray(frame.toolCall?.functionCalls)) handleTools(connection, frame.toolCall.functionCalls)
 
-    if (content?.turnComplete || content?.interactionStatus === 'IDLE') {
+    if (!content?.interrupted && (content?.turnComplete || content?.interactionStatus === 'IDLE')) {
       utteranceEnded = true
       if (!asked && !nudged && state.rantBuffer.trim() && detectUnfiredPromise(spoken || modelText)) {
         nudged = clientText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
@@ -599,7 +674,7 @@ function createInlineLiveEngine(deps) {
   }
 
   async function recentHistory(run) {
-    const sessionId = callSession(run)
+    const sessionId = run.pinnedSessionId
     if (!sessionId) return null
     let timer
     const deadline = new Promise(resolve => {
@@ -608,7 +683,7 @@ function createInlineLiveEngine(deps) {
     })
     try {
       const response = await Promise.race([rpc('session.history', { session_id: sessionId }, 2000), deadline])
-      if (sessionId !== getFocusedSessionId() || !Array.isArray(response?.messages)) return null
+      if (live !== run || !Array.isArray(response?.messages)) return null
       const history = []
       for (let i = response.messages.length - 1; i >= 0 && history.length < 12; i--) {
         const row = response.messages[i]
@@ -993,9 +1068,12 @@ function createInlineLiveEngine(deps) {
     }
     audioPaused = false
     const voice = typeof opts.voice === 'string' ? opts.voice.trim() : ''
+    const pinnedSessionId = (typeof opts.sessionId === 'string' && opts.sessionId.trim()) || getFocusedSessionId() || ''
+    const storedSessionId = (typeof opts.storedSessionId === 'string' && opts.storedSessionId.trim()) || ''
     const run = {
       resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
+      pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       voice: voice || undefined,
       proactiveVideo: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
       rantLock: opts.rantLock === undefined ? undefined : Boolean(opts.rantLock),
@@ -1027,6 +1105,18 @@ function createInlineLiveEngine(deps) {
     await run.starting
   }
 
+  function tasksSettled() {
+    if (!tasks.size) return Promise.resolve()
+    return new Promise(resolve => {
+      const timer = setTimeoutImpl(done, 900000)
+      function done() {
+        clearTimeoutImpl(timer)
+        resolve()
+      }
+      idleWaiters.push(done)
+    })
+  }
+
   async function stop() {
     audioPaused = false
     const run = live
@@ -1054,7 +1144,8 @@ function createInlineLiveEngine(deps) {
     stopTracks(run.micStream)
     flushAudio(run)
     publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0 })
-    void Promise.resolve(run.logging).finally(() => deps.onStopped?.())
+    // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
+    void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
       try { await ctx?.close() } catch { /* already closed */ }
     }))
@@ -1077,6 +1168,7 @@ function createInlineLiveEngine(deps) {
     }
     unsubscribe?.()
     tasks.clear()
+    for (const resolve of idleWaiters.splice(0)) resolve()
     notices.length = 0
     void stop()
   }

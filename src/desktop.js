@@ -82,13 +82,14 @@ const CSS = `
 
 .gli-quick {
   --popover-surface: var(--ui-bg-elevated, #14142e);
-  z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 300px; max-width: calc(100vw - 16px);
+  z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 288px; max-width: calc(100vw - 16px);
   max-height: var(--radix-popover-content-available-height); overflow-y: auto;
   padding: 10px; border-radius: 12px; background: var(--ui-bg-elevated, #14142e); color: var(--ui-text-primary, #f2f2f2);
   border: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 14%, transparent);
   box-shadow: 0 10px 30px rgba(0, 0, 0, .35); font-size: 0.75rem; line-height: 1.35;
 }
 .gli-quick > * { flex: 0 0 auto; }
+.gli-select-content { width: 224px; min-width: 180px; max-width: min(248px, calc(100vw - 32px)); max-height: 220px; }
 .gli-quick-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .gli-quick-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .gli-quick-row > .gli-quick-select { flex: 1; min-width: 0; }
@@ -236,6 +237,10 @@ const CSS = `
 
 const NAME_FALLBACKS = { default: 'Hermes' }
 
+// SelectContent only has a minimum width. Inline, so it wins over the app's utility classes.
+const QUICK_SELECT_STYLE = { width: 224, minWidth: 180, maxWidth: 'min(248px, calc(100vw - 32px))', maxHeight: 220 }
+const SETTINGS_SELECT_STYLE = { maxWidth: 'min(320px, calc(100vw - 32px))', maxHeight: 260 }
+
 // Google's prebuilt voices and their tones, as in core.py CURATED_VOICES.
 const PRESET_VOICES = [
   ['Zephyr', 'Bright'], ['Puck', 'Upbeat'], ['Charon', 'Informative'], ['Kore', 'Firm'], ['Fenrir', 'Excitable'],
@@ -250,6 +255,8 @@ const $state = atom(IDLE_STATE)
 const $profiles = atom([])
 // The bot the current call was started with. Its key, voice and name hold for the whole call.
 const $callProfile = atom('')
+// The chat the call is pinned to: { sessionId, storedSessionId, onScreen }, or null on a fresh draft.
+const $callSession = atom(null)
 const $noConnection = atom(null)
 
 let callConnection = null
@@ -271,7 +278,30 @@ function getFocusedProfile() {
 }
 
 function getFocusedConnection() {
-  return host.state.focusedSessionOwner?.get()?.connectionId || host.state.connectionId?.get() || null
+  return host.state.focusedSessionOwner?.get()?.connectionId || getWindowConnection()
+}
+
+function getWindowConnection() {
+  return host.state.connectionId?.get() || null
+}
+
+// False once a request would reach another machine: the window switched servers, or ctx.rest would
+// follow the focused chat elsewhere. Focus on a terminal or another tile of the same host is fine.
+function onCallHost(connection, windowConnection) {
+  const differs = (from, to) => Boolean(from && to && from !== to)
+
+  return !differs(windowConnection, getWindowConnection()) && !differs(connection, getFocusedConnection())
+}
+
+// Read at click time: pressing inside a tile focuses it first. The host gives composer.actions no
+// composer session today, so the focused chat stands in for it.
+function captureTarget(composer) {
+  return {
+    sessionId: composer?.sessionId || host.state.focusedSessionId.get() || null,
+    storedSessionId: composer?.storedSessionId || host.state.focusedStoredSessionId?.get() || null,
+    profile: getFocusedProfile(),
+    connection: getFocusedConnection()
+  }
 }
 
 // An explicit ?profile= wins over the focused chat's profile that ctx.rest would otherwise add.
@@ -323,7 +353,7 @@ function botName(profile, rows) {
     .join(' ')
 }
 
-function getEngine() {
+function getEngine(target = captureTarget()) {
   if (engine?.getState().active) {
     return engine
   }
@@ -331,46 +361,91 @@ function getEngine() {
   // A new call gets a fresh transcript, camera selection and draft session.
   engine?.dispose()
   let voiceSessionId = ''
-  const callProfile = getFocusedProfile()
-  const connection = getFocusedConnection()
+  const { profile: callProfile, connection, sessionId, storedSessionId } = target
+  const windowConnection = getWindowConnection()
   callConnection = connection
+  let pinned = sessionId ? { sessionId, storedSessionId, onScreen: true } : null
   let lease
-  async function openRoute() {
-    let route = callProfile
-    if (connection) {
-      const routes = await host.profileRoutes()
-      route = routes.find(row => row.connectionId === connection && row.profile === callProfile)
-      if (!route) throw new Error('The call profile is unavailable.')
+  // A user-started call takes the interactive slot instead of queuing behind background dials.
+  const dial = { spawnPriority: 'foreground' }
+  async function findRoute() {
+    let routes
+    try {
+      routes = await host.profileRoutes()
+    } catch (error) {
+      if (connection) throw error
+      return callProfile
     }
-    return { route, release: await host.retainProfile?.(route) }
+    const matches = routes.filter(row => row.profile === callProfile || row.targetProfile === callProfile)
+    const exact = matches.filter(row => row.connectionId === connection)
+    const found = exact.find(row => row.profile === callProfile) || exact[0]
+    if (found) return found
+    // A local route stands in only for a local call, never for a remote one.
+    const local = !connection || connection === 'local' ? matches.filter(row => row.mode === 'local') : []
+    if (local.length === 1) return local[0]
+    if (!connection) return callProfile
+    throw new Error('The call profile is unavailable.')
+  }
+  async function openRoute() {
+    const route = await findRoute()
+    return { route, release: await host.retainProfile?.(route, dial) }
   }
   async function rpc(method, params, timeoutMs) {
     if (!host.requestProfile) return host.request(method, params, timeoutMs)
     lease ??= openRoute().catch(error => { lease = null; throw error })
     const { route } = await lease
-    return host.requestProfile(route, method, params, timeoutMs)
+    return host.requestProfile(route, method, params, timeoutMs, dial)
   }
   $callProfile.set(callProfile)
+  $callSession.set(pinned)
   void loadProfiles()
-  engine = createInlineLiveEngine({
-    getFocusedProfile: () => getFocusedConnection() === connection ? getFocusedProfile() : '',
+  const own = createInlineLiveEngine({
+    getFocusedProfile: () => {
+      if (pinned) return callProfile
+      return onCallHost(connection, windowConnection) ? getFocusedProfile() : ''
+    },
     rest: async (path, opts) => {
       if (path === '/session') {
         const starting = engine
         await settingsQueue
         if (starting !== engine || !starting?.getState().active) throw new Error('The call has ended.')
       }
-      if (getFocusedConnection() !== connection) throw new Error('The call connection is no longer focused.')
+      if (!onCallHost(connection, windowConnection)) throw new Error('The call connection is no longer focused.')
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
     rpc,
     onStopped: () => lease?.then(({ release }) => release?.(), () => {}),
-    getFocusedSessionId: () => host.state.focusedSessionId.get(),
+    getFocusedSessionId: () => {
+      // A reconnect or backend restart re-resumes the chat under a new runtime id. LiveStrip and
+      // focus both name it by the stored id; take the newest runtime id from either.
+      if (engine === own && $callSession.get()) {
+        pinned = $callSession.get()
+      }
+
+      const focusedStored = host.state.focusedStoredSessionId?.get()
+      const focusedId = host.state.focusedSessionId.get()
+
+      if (pinned?.storedSessionId && focusedStored === pinned.storedSessionId && focusedId && focusedId !== pinned.sessionId) {
+        pinned = { ...pinned, sessionId: focusedId }
+
+        if (engine === own) {
+          $callSession.set(pinned)
+        }
+      }
+
+      return pinned?.sessionId || focusedId
+    },
     // Voice started on a fresh draft still needs a session for delegated work to run in.
     createSession: async () => {
       if (!voiceSessionId) {
         const created = await rpc('session.create', { profile: callProfile }, 30000)
         voiceSessionId = (created && created.session_id) || ''
+
+        // No composer shows this new chat, so the strip stays where the draft was.
+        if (voiceSessionId && engine === own) {
+          pinned = { sessionId: voiceSessionId, storedSessionId: null, onScreen: false }
+          $callSession.set(pinned)
+        }
       }
 
       return voiceSessionId
@@ -379,30 +454,31 @@ function getEngine() {
     notify: note => host.notify(typeof note === 'string' ? { kind: 'info', title: PLUGIN_TITLE, message: note } : note),
     onState: next => $state.set({ ...IDLE_STATE, ...next })
   })
+  engine = own
 
   return engine
 }
 
 // Every control routes through here so a rejected engine call surfaces as a toast.
-async function run(action) {
+async function run(action, target) {
   haptic('tap')
 
   try {
-    await action(getEngine())
+    await action(getEngine(target))
   } catch (error) {
     fail(error)
   }
 }
 
-function toggleCall() {
+function toggleCall(target = captureTarget()) {
   activePreview?.stop()
   return run(async live => {
     if ($state.get().active) {
       await live.stop()
     } else {
-      await live.start()
+      await live.start({ sessionId: target.sessionId, storedSessionId: target.storedSessionId })
     }
-  })
+  }, target)
 }
 
 function whenLive(action) {
@@ -464,6 +540,7 @@ function TriggerButton() {
   const owner = useValue(host.state.focusedSessionOwner || $noConnection)
   const windowConnection = useValue(host.state.connectionId || $noConnection)
   const connection = owner?.connectionId || windowConnection
+  const composer = useComposerSession()
   const [open, setOpen] = useState(false)
   const label = active ? 'End Gemini 4 Live' : 'Start Gemini 4 Live voice and vision'
   const close = () => setOpen(false)
@@ -482,7 +559,7 @@ function TriggerButton() {
           'data-live': active ? '' : undefined,
           onClick: () => {
             close()
-            void toggleCall()
+            void toggleCall(captureTarget(composer))
           },
           type: 'button',
           children: liveIcon()
@@ -787,8 +864,9 @@ function useVoicePreview() {
 let settingsQueue = Promise.resolve()
 
 function postSettings(profile, patch, connection) {
+  const windowConnection = getWindowConnection()
   const sent = settingsQueue.then(async () => {
-    if (connection !== getFocusedConnection()) throw new Error('The settings connection is no longer focused.')
+    if (!onCallHost(connection, windowConnection)) throw new Error('The settings connection is no longer focused.')
     const result = await pluginCtx.rest(withProfile('/settings', profile), {
       method: 'POST',
       body: { profile, ...patch }
@@ -928,7 +1006,8 @@ function VideoFeed({ frame, mirrored, stream }) {
 function LiveStrip() {
   const state = useValue($state)
   const focused = useValue(host.state.focusedSessionId)
-  const { sessionId } = useComposerSession()
+  const { sessionId, storedSessionId } = useComposerSession()
+  const callSession = useValue($callSession)
   const callProfile = useValue($callProfile)
   const agentName = botName(callProfile || 'default', useValue($profiles))
   // '', 'source' or 'voice': only one picker is ever open.
@@ -942,9 +1021,23 @@ function LiveStrip() {
   const opener = useRef(null)
   const dismissedOutside = useRef(false)
 
-  // Split view mounts one composer per tile; the strip follows the focused one, as the voice does.
-  const visible = state.active && !(focused && sessionId !== focused)
+  // Split view mounts one composer per tile; the strip stays on the call's chat wherever focus goes.
+  // A call started on a fresh draft has no composer to stay on, so it follows focus.
+  const ownsCall = callSession?.onScreen
+    ? sessionId === callSession.sessionId ||
+      Boolean(storedSessionId && storedSessionId === callSession.storedSessionId)
+    : !(focused && sessionId !== focused)
+  const visible = state.active && ownsCall
   const videoOn = state.active && state.videoMode !== 'off'
+
+  // The call's tile was re-resumed under a new runtime id: send the next ask to that one.
+  useEffect(() => {
+    const call = $callSession.get()
+
+    if (state.active && call?.storedSessionId && storedSessionId === call.storedSessionId && sessionId && sessionId !== call.sessionId) {
+      $callSession.set({ ...call, sessionId })
+    }
+  }, [state.active, sessionId, storedSessionId, callSession])
 
   useEffect(() => {
     if (!visible) {
@@ -1339,6 +1432,7 @@ function Choice({ hint, label, onChange, options, value }) {
       children: [
         jsx(SelectTrigger, { 'aria-label': label, className: 'gli-control', children: jsx(SelectValue, {}) }),
         jsx(SelectContent, {
+          style: SETTINGS_SELECT_STYLE,
           children: shown.map(([option, text]) =>
             jsx(SelectItem, { value: String(option), children: text }, String(option))
           )
@@ -1687,6 +1781,7 @@ function SettingsPage() {
             children: [
               jsx(SelectTrigger, { 'aria-label': 'Profile', className: 'gli-profile', children: jsx(SelectValue, {}) }),
               jsx(SelectContent, {
+                style: SETTINGS_SELECT_STYLE,
                 children: options.map(entry =>
                   jsx(
                     SelectItem,
@@ -1801,6 +1896,7 @@ function SettingsPage() {
                     children: [
                       jsx(SelectTrigger, { 'aria-label': 'Voice', className: 'gli-voice-select', children: jsx(SelectValue, {}) }),
                       jsx(SelectContent, {
+                        style: SETTINGS_SELECT_STYLE,
                         children: [...voices, [CUSTOM_VOICE, 'Custom voice...']].map(([id, text]) =>
                           jsx(SelectItem, { value: id, children: text }, id)
                         )
@@ -2008,7 +2104,8 @@ function QuickSettingsMenu({ close, connection, profile }) {
 
   useEffect(() => {
     const started = ++generation.current
-    const current = () => started === generation.current && connection === getFocusedConnection()
+    const windowConnection = getWindowConnection()
+    const current = () => started === generation.current && onCallHost(connection, windowConnection)
 
     if (!$profiles.get().length) {
       void loadProfiles()
@@ -2138,6 +2235,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
               jsx(SelectTrigger, { 'aria-label': 'Voice', className: 'gli-quick-select', children: jsx(SelectValue, {}) }),
               jsx(SelectContent, {
                 className: 'gli-select-content',
+                style: QUICK_SELECT_STYLE,
                 children: [...voiceOptions(listed, [form.voice])].map(([id, { name, tone }]) =>
                   jsx(SelectItem, { value: id, children: [name, tone].filter(Boolean).join(' · ') }, id)
                 )
@@ -2244,6 +2342,7 @@ export default {
       $state.set(IDLE_STATE)
       $profiles.set([])
       $callProfile.set('')
+      $callSession.set(null)
       style.remove()
     })
 

@@ -83,7 +83,8 @@ async def create_session(body: dict[str, Any], profile: Optional[str] = None) ->
 @router.post("/log-turn")
 async def log_turn(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
     return await _call(core.log_voice_turn, body.get("session_id"), body.get("user_text"),
-                       body.get("assistant_text"), body.get("profile") or profile)
+                       body.get("assistant_text"), body.get("profile") or profile,
+                       body.get("stored_session_id"))
 
 
 @router.get("/screen-sources")

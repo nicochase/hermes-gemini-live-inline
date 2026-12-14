@@ -705,6 +705,22 @@ def test_log_voice_turn_resolves_an_open_chat_by_runtime_id(home, monkeypatch):
     assert core.log_voice_turn("rt-unknown", "hi", "yo")["ok"] is False
 
 
+def test_log_voice_turn_falls_back_to_the_stored_id_off_the_chats_backend(home, monkeypatch):
+    alpha = home / "profiles" / "alpha"
+    _new_chat(alpha, "alpha-stored")
+    # This backend has no tui_gateway, or holds other chats: the runtime id names nothing here.
+    monkeypatch.delitem(sys.modules, "tui_gateway.server", raising=False)
+    assert core.log_voice_turn("rt-elsewhere", "hi", "hello", "alpha", "alpha-stored") == {"ok": True, "logged": 2}
+    _fake_gateway(monkeypatch, {"rt-other": {"session_key": "other"}})
+    assert core.log_voice_turn("rt-elsewhere", "bye", "", "alpha", " alpha-stored ") == {"ok": True, "logged": 1}
+    assert _rows(alpha, "alpha-stored") == [("user", "hi"), ("assistant", "hello"), ("user", "bye")]
+    # An open chat in this backend still wins over the stored id the client sent.
+    _fake_gateway(monkeypatch, {"rt-here": {"session_key": "here-stored"}})
+    assert core.log_voice_turn("rt-here", "yo", "", None, "alpha-stored") == {"ok": True, "logged": 1}
+    assert _rows(home, "here-stored") == [("user", "yo")]
+    assert core.log_voice_turn("rt-elsewhere", "hi", "yo", "alpha", "ghost")["error"] == "That chat is not saved yet."
+
+
 def test_profile_status_and_settings_do_not_cross(home, monkeypatch):
     alpha = home / "profiles" / "alpha"
     # The launch process has a key in its environment; alpha has none of its own.

@@ -149,6 +149,7 @@ function harness(t, overrides = {}) {
     },
     notify: note => notices.push(note),
     onState: overrides.onState,
+    onStopped: overrides.onStopped,
     navigatorImpl: overrides.navigatorImpl ?? { mediaDevices: { getUserMedia: async options => {
       mediaOptions.push(options)
       return { getTracks: () => tracks }
@@ -322,6 +323,162 @@ test('a missing transcript falls back to the brief and streams up to 2,000 reply
   ])
 })
 
+test('fresh asks queue in order during admission while a repeated call ID submits once', async t => {
+  const first = deferred()
+  const second = deferred()
+  const replies = [first.promise, second.promise, { status: 'started', admission_id: 'third' }]
+  const h = harness(t, { rpc: () => replies.shift() })
+  await h.engine.start()
+  h.input('First request, verbatim.')
+  h.tool('ask_hermes', { request: 'First request' }, 'first')
+  await h.advance(450)
+
+  h.input('Second request, verbatim.')
+  h.tool('ask_hermes', {}, 'second')
+  h.tool('ask_hermes', {}, 'second')
+  h.tool('ask_hermes', { request: 'Third request' }, 'third')
+  await h.advance(500)
+  assert.deepEqual(h.calls.map(call => call.params.text), ['First request, verbatim.'])
+
+  first.resolve({ status: 'started', admission_id: 'first' })
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.params.text), ['First request, verbatim.', 'Second request, verbatim.'])
+  second.resolve({ status: 'started', admission_id: 'second' })
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.params.text), ['First request, verbatim.', 'Second request, verbatim.', 'Third request'])
+
+  for (const id of ['first', 'second', 'third']) {
+    h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { admission_id: id, text: `${id} done` } })
+  }
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['first done', 'second done', 'third done'])
+})
+
+test('barge-in without turnComplete permits a new ask and later direct logging', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Check Friday.')
+  h.tool('ask_hermes', { request: 'Check Friday' }, 'friday')
+  await h.advance(450)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Friday is clear.' } })
+
+  h.socket.message({ serverContent: {
+    interrupted: true, interactionStatus: 'IN_PROGRESS', outputTranscription: { text: 'Friday is clear.' },
+  } })
+  assert.equal(h.engine.getState().phase, 'listening')
+  h.input('Now check Monday, please.')
+  h.tool('ask_hermes', { request: 'Check Monday' }, 'monday')
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.params.text), ['Check Friday.', 'Now check Monday, please.'])
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Monday is booked.' } })
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.', 'Monday is booked.'])
+
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Monday is booked.' } } })
+  h.socket.message({ serverContent: { interrupted: true } })
+  h.input('Thank you for checking.')
+  h.socket.message({ serverContent: { outputTranscription: { text: 'You’re welcome.' }, turnComplete: true } })
+  await h.advance(300)
+  assert.deepEqual(h.requests.filter(request => request.path === '/log-turn').map(request => request.opts.body), [{
+    session_id: 'focused-chat', user_text: 'Thank you for checking.', assistant_text: 'You’re welcome.',
+  }])
+})
+
+test('the pinned call session survives terminal focus and a profile switch', async t => {
+  const history = deferred()
+  let profile = 'ops'
+  const h = harness(t, {
+    getFocusedProfile: () => profile,
+    history: (params, timeoutMs) => {
+      assert.deepEqual(params, { session_id: 'ops-sess-1' })
+      assert.equal(timeoutMs, 2000)
+      return history.promise
+    },
+  })
+  const starting = h.engine.start({ sessionId: ' ops-sess-1 ', storedSessionId: 'ops-stored-1' })
+  h.setFocus(null)
+  history.resolve({ messages: [{ role: 'user', text: 'History for Ops' }] })
+  await starting
+  assert.deepEqual(h.requests[0].opts.body.history, [{ role: 'user', text: 'History for Ops' }])
+  assert.equal(h.requests[0].opts.body.profile, 'ops')
+
+  h.tool('ask_hermes', { request: 'Check Friday' }, 'friday')
+  await h.advance(450)
+  profile = 'default'
+  h.setFocus('other-profile-chat')
+  h.tool('ask_hermes', { request: 'Check Monday' }, 'monday')
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.params.session_id), ['ops-sess-1', 'ops-sess-1'])
+  assert.equal(h.creates, 0)
+})
+
+for (const [label, rejectSubmit] of [
+  ['a thrown 4009 error', () => { throw Object.assign(new Error('Session occupied'), { code: 4009 }) }],
+  ['a returned 4009 error', () => ({ error: { code: 4009 } })],
+  ['a returned busy message', () => ({ status: 'rejected', message: 'A turn is already running' })],
+]) {
+  test(`prompt.submit steers the busy session after ${label}`, async t => {
+    const steered = deferred()
+    const h = harness(t, { rpc: method => method === 'prompt.submit' ? rejectSubmit() : steered.promise })
+    await h.engine.start()
+    h.input('Only check the Friday logs.')
+    h.tool('ask_hermes', { request: 'Check Friday logs' })
+    await h.advance(450)
+    assert.deepEqual(h.calls[1], {
+      method: 'session.steer', params: { session_id: 'focused-chat', text: 'Only check the Friday logs.' }, timeoutMs: 15000,
+    })
+    assert.equal(h.engine.getState().rantBuffer, 'Only check the Friday logs.')
+    assert.deepEqual(clientTexts(h.socket), [])
+    h.event({ type: 'message.delta', session_id: 'focused-chat', payload: { text: 'Friday logs are clear.' } })
+    h.event({ type: 'message.completed', session_id: 'focused-chat' })
+    steered.resolve({ status: 'queued' })
+    await settle()
+    assert.equal(h.engine.getState().rantBuffer, '')
+    assert.equal(h.engine.getState().activeDelegation.status, 'done')
+    assert.equal(h.engine.getState().lastError, null)
+    assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday logs are clear.'])
+  })
+}
+
+test('a rejected busy fallback leaves the transcript available for retry', async t => {
+  const h = harness(t, { rpc: method => method === 'prompt.submit' ? { error: 'Session is mid-turn' } : { status: 'rejected' } })
+  await h.engine.start()
+  h.input('Check the logs, please.')
+  h.tool('ask_hermes', { request: 'Check logs' })
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.method), ['prompt.submit', 'session.steer'])
+  assert.equal(h.engine.getState().activeDelegation.status, 'error')
+  assert.equal(h.engine.getState().rantBuffer, 'Check the logs, please.')
+})
+
+test('a prompt that Hermes already queued stays on its original admission', async t => {
+  const h = harness(t, { rpc: () => ({ status: 'queued', reason: 'Session is busy', admission_id: 'queued-1' }) })
+  await h.engine.start()
+  h.tool('ask_hermes', { request: 'Read the report' })
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(call => call.method), ['prompt.submit'])
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { admission_id: 'queued-1', text: 'Report is ready.' } })
+  assert.equal(h.engine.getState().activeDelegation.status, 'done')
+})
+
+for (const fields of [{ session_id: 'ops-stored-1' }, { session_id: 'worker-chat', stored_session_id: 'ops-stored-1' }]) {
+  test(`turn.completed matches the stored chat through ${Object.keys(fields).at(-1)}`, async t => {
+    const h = harness(t)
+    h.setFocus(null)
+    await h.engine.start({ sessionId: 'ops-sess-1', storedSessionId: ' ops-stored-1 ' })
+    h.tool('ask_hermes', { request: 'Read the report' })
+    await h.advance(450)
+    assert.equal(h.calls[0].params.session_id, 'ops-sess-1')
+    h.event({ type: 'turn.completed', session_id: 'unrelated-chat', payload: { text: 'Wrong session.' } })
+    h.event({ type: 'turn.completed', ...fields, payload: { admission_id: 'other', text: 'Wrong admission.' } })
+    assert.equal(h.engine.getState().activeDelegation.status, 'running')
+    h.event({ type: 'text.delta', ...fields, payload: { delta: 'Report is ready.' } })
+    h.event({ type: 'turn.completed', ...fields, payload: { admission_id: 'admission-1' } })
+    assert.equal(h.engine.getState().activeDelegation.status, 'done')
+    assert.deepEqual(clientTexts(h.socket), [
+      '[Task result — speak this answer clearly and faithfully to the user]:\nReport is ready.',
+    ])
+  })
+}
+
 test('steer and cancel control the delegated chat after focus changes', async t => {
   const h = harness(t)
   h.setFocus(null)
@@ -387,7 +544,7 @@ test('the promise nudge runs once per utterance and skips turns that called tool
   assert.equal(clientTexts(h.socket).length, 2)
 })
 
-test('Send Rant waits 1200 ms then sends the full transcript with the shared frame', async t => {
+test('Send Rant sends the full transcript and accepts a later distinct ask', async t => {
   const h = harness(t)
   await h.engine.start({ videoMode: 'screen', rantLock: true })
   await settle()
@@ -407,9 +564,11 @@ test('Send Rant waits 1200 ms then sends the full transcript with the shared fra
   assert.deepEqual(h.calls[1].params.attachments, [{ path: '/cache/voice-context.jpg', mime: 'image/jpeg' }])
   assert.equal(h.calls[1].params.text, 'First part of my rant.  The last, exact words.')
   assert.equal(h.calls[1].params.voice_context, '[Visual context: A frame from the shared screen is attached.]')
-  h.tool('ask_hermes', { request: 'Late Gemini summary' }, 'late')
-  await settle()
-  assert.equal(h.calls.filter(call => call.method === 'prompt.submit').length, 1)
+  h.tool('ask_hermes', { request: 'Check Monday too' }, 'late')
+  await h.advance(450)
+  assert.equal(h.calls.length, 3)
+  assert.equal(h.calls[2].method, 'prompt.submit')
+  assert.equal(h.calls[2].params.text, 'Check Monday too')
   assert.equal(h.engine.getState().rantBuffer, '')
 })
 
@@ -872,6 +1031,28 @@ test('playback falls back to a separate default-rate context and dispose closes 
   assert.ok(h.contexts.every(context => context.closed))
 })
 
+test('receiving PCM resumes a suspended playback context before scheduling audio', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  const [mic, playback] = h.contexts
+  playback.state = 'suspended'
+  playback.resumed = false
+  mic.resumed = false
+  const resume = playback.resume.bind(playback)
+  playback.resume = () => {
+    assert.equal(h.sources.length, 0)
+    playback.state = 'running'
+    return resume()
+  }
+  const part = { inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AID/fw==' } }
+  h.socket.message({ serverContent: { modelTurn: { parts: [part] } } })
+  assert.equal(playback.resumed, true)
+  assert.equal(mic.resumed, false)
+  assert.equal(h.sources.length, 1)
+  assert.equal(h.sources[0].context, playback)
+  assert.equal(h.sources[0].at, 0.06)
+})
+
 test('interruption flushes every queued 24 kHz audio source immediately', async t => {
   const h = harness(t)
   await h.engine.start()
@@ -1137,14 +1318,14 @@ test('history times out after two seconds and the call opens without it', async 
   assert.equal(Object.hasOwn(h.requests[0].opts.body, 'history'), false)
 })
 
-test('history from a chat that lost focus is discarded', async t => {
+test('history from the pinned chat survives a focus change during lookup', async t => {
   const lookup = deferred()
   const h = harness(t, { history: () => lookup.promise })
   const start = h.engine.start()
   h.setFocus('another-chat')
   lookup.resolve({ messages: [{ role: 'user', text: 'old chat' }] })
   await start
-  assert.equal(Object.hasOwn(h.requests[0].opts.body, 'history'), false)
+  assert.deepEqual(h.requests[0].opts.body.history, [{ role: 'user', text: 'old chat' }])
 })
 
 test('ending a call cancels a pending Send Rant fallback', async t => {
@@ -1180,4 +1361,121 @@ test('saved logging opt-out consumes direct transcripts without creating a chat'
   assert.equal(h.creates, 0)
   assert.equal(h.engine.getState().rantBuffer, '')
   assert.equal(h.requests.some(request => request.path === '/log-turn'), false)
+})
+
+test('a follow-up Hermes queues behind the running ask speaks only its own answer', async t => {
+  const replies = [{ status: 'streaming' }, { status: 'queued' }]
+  const h = harness(t, { rpc: () => replies.shift() })
+  await h.engine.start()
+  h.input('Check Friday.')
+  h.tool('ask_hermes', { request: 'Check Friday' }, 'friday')
+  await h.advance(450)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  h.input(' Actually check Monday.')
+  h.tool('ask_hermes', { request: 'Check Monday' }, 'monday')
+  await h.advance(450)
+  assert.equal(h.calls.length, 2)
+  // busy_input_mode interrupt: the running turn ends interrupted, then the queued one runs.
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'interrupted', text: 'Friday is' } })
+  assert.deepEqual(clientTexts(h.socket), [])
+  h.event({ type: 'message.start', session_id: 'focused-chat' })
+  h.event({ type: 'message.delta', session_id: 'focused-chat', payload: { text: 'Monday is booked.' } })
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete' } })
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Monday is booked.'])
+  assert.equal(h.engine.getState().activeDelegation.status, 'done')
+})
+
+test('a queued follow-up behind a completed answer speaks both answers in order', async t => {
+  const replies = [{ status: 'streaming' }, { status: 'queued' }]
+  const h = harness(t, { rpc: () => replies.shift() })
+  await h.engine.start()
+  h.tool('ask_hermes', { request: 'Check Friday' }, 'friday')
+  await h.advance(450)
+  h.tool('ask_hermes', { request: 'Check Monday' }, 'monday')
+  await h.advance(450)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Friday is clear.' } })
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Monday is booked.' } })
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.', 'Monday is booked.'])
+})
+
+test('a queued ask with no voice task ahead skips the running turn of the chat', async t => {
+  const h = harness(t, { rpc: () => ({ status: 'queued' }) })
+  await h.engine.start()
+  h.tool('ask_hermes', { request: 'Check Monday' }, 'monday')
+  await h.advance(450)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Typed answer.' } })
+  assert.equal(h.engine.getState().activeDelegation.status, 'running')
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Monday is booked.' } })
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Monday is booked.'])
+})
+
+for (const status of ['redirected', 'steered']) {
+  test(`a follow-up Hermes ${status} into the running turn is answered once`, async t => {
+    const replies = [{ status: 'streaming' }, { status }]
+    const h = harness(t, { rpc: () => replies.shift() })
+    await h.engine.start()
+    h.tool('ask_hermes', { request: 'Check Friday' }, 'friday')
+    await h.advance(450)
+    h.tool('ask_hermes', { request: 'Only the morning' }, 'morning')
+    await h.advance(450)
+    h.event({ type: 'message.delta', session_id: 'focused-chat', payload: { text: 'Friday morning is clear.' } })
+    h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete' } })
+    assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday morning is clear.'])
+    assert.equal(h.engine.getState().activeDelegation.status, 'done')
+  })
+}
+
+test('a completion that arrives while the frame attaches is not taken as the answer', async t => {
+  const attach = deferred()
+  const h = harness(t, { rpc: method => method === 'image.attach_bytes' ? attach.promise : { status: 'streaming' } })
+  await h.engine.start({ videoMode: 'screen' })
+  await h.advance(1000)
+  assert.ok(h.engine.getState().previewDataUrl)
+  h.input('What is on screen?')
+  const rant = h.engine.sendRant()
+  await h.advance(1200)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Earlier typed answer.' } })
+  attach.resolve({ attached: true, path: '/cache/voice-context.jpg' })
+  await settle()
+  assert.deepEqual(h.calls.map(call => call.method), ['image.attach_bytes', 'prompt.submit'])
+  assert.equal(h.engine.getState().activeDelegation.status, 'running')
+  await rant
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'A dashboard.' } })
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['A dashboard.'])
+})
+
+test('direct turns on a pinned chat send its stored id for a backend that does not hold it', async t => {
+  const h = harness(t)
+  h.setFocus(null)
+  await h.engine.start({ sessionId: 'ops-sess-1', storedSessionId: 'ops-stored-1' })
+  h.input('Thank you for checking.')
+  h.socket.message({ serverContent: { outputTranscription: { text: 'You’re welcome.' }, turnComplete: true } })
+  await h.advance(300)
+  assert.deepEqual(h.requests.filter(request => request.path === '/log-turn').map(request => request.opts.body), [{
+    session_id: 'ops-sess-1', stored_session_id: 'ops-stored-1',
+    user_text: 'Thank you for checking.', assistant_text: 'You’re welcome.',
+  }])
+})
+
+test('ending a call keeps the chat connection until a running ask reports', async t => {
+  let stopped = 0
+  const h = harness(t, { onStopped: () => { stopped += 1 }, rpc: () => ({ status: 'streaming' }) })
+  await h.engine.start()
+  h.tool('ask_hermes', { request: 'Draft the report' })
+  await h.advance(450)
+  await h.engine.stop()
+  await settle()
+  assert.equal(stopped, 0)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Drafted.' } })
+  await settle()
+  assert.equal(stopped, 1)
+
+  await h.engine.start()
+  h.tool('ask_hermes', { request: 'Draft another' }, 'again')
+  await h.advance(450)
+  await h.engine.stop()
+  await h.advance(899999)
+  assert.equal(stopped, 1)
+  await h.advance(1)
+  assert.equal(stopped, 2)
 })
