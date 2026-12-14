@@ -993,15 +993,22 @@ function createInlineLiveEngine(deps) {
         if (typeof args.message !== 'string' || !args.message.trim()) return
         const text = buildVerbatimPrompt('', args.message, cleanVisualContext(args.visual_context, state.videoMode))
         let response
+        if (ownsSubmit) run.submittingTranscript = steeringTranscript
         try {
           response = await rpc('session.steer', { session_id: sessionId, text }, 15000)
         } catch (error) {
           // These refusals occur before the agent sees the text. A timeout or
           // a plain rejection can follow delivery and must never be replayed.
           const reason = error?.data?.reason ?? error?.reason
-          if (reason !== 'stale_generation' && reason !== 'execution_not_ready' &&
-              error?.message !== 'Session execution identity unavailable; reconnect before controlling this turn') throw error
+          // AuthorityRefusal (4001) can fail the storage check before apply().
+          // A generic storage failure (5001) can also occur after delivery.
+          const refusedBeforeDelivery = reason === 'stale_generation' || reason === 'execution_not_ready' ||
+            reason === 'unsupported_control' || (reason === 'storage_unavailable' && error?.code === 4001) ||
+            error?.message === 'Session execution identity unavailable; reconnect before controlling this turn'
+          if (!refusedBeforeDelivery) throw error
           response = { status: 'rejected', delivered: false }
+        } finally {
+          if (ownsSubmit) run.submittingTranscript = ''
         }
         if (disposed || live !== run || run.stopping || response?.voice_stopped) return
         if (response?.status === 'rejected' && response.delivered === false) {
@@ -1036,6 +1043,8 @@ function createInlineLiveEngine(deps) {
     } catch {
       if (disposed || live !== run || run.stopping) return
       if (name === 'steer_hermes') {
+        // Consume this turn so a queued retry cannot replace the warning.
+        submittedUtterance = Math.max(submittedUtterance, turn)
         // Keep uncertain words out of the next spoken request.
         if (!snapshot && state.rantBuffer.startsWith(steeringTranscript)) {
           setBuffer(state.rantBuffer.slice(steeringTranscript.length))
@@ -4470,7 +4479,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.2' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.3' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

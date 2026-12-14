@@ -3054,6 +3054,8 @@ for (const [reason, verdict] of [
   ['idle', () => ({ status: 'rejected', delivered: false })],
   ['generation changed', () => { throw Object.assign(new Error('refused'), { data: { reason: 'stale_generation' } }) }],
   ['agent unavailable', () => { throw Object.assign(new Error('refused'), { data: { reason: 'execution_not_ready' } }) }],
+  ['managed worker', () => { throw Object.assign(new Error('refused'), { code: 4001, data: { reason: 'unsupported_control' } }) }],
+  ['storage preflight', () => { throw Object.assign(new Error('refused'), { code: 4001, data: { reason: 'storage_unavailable' } }) }],
   ['desktop preflight', () => { throw new Error('Session execution identity unavailable; reconnect before controlling this turn') }],
 ]) {
   test(`tool correction during task completion queues exactly once in its original chat — ${reason}`, async t => {
@@ -3083,6 +3085,8 @@ for (const [reason, verdict] of [
 
 for (const method of ['automatic', 'tool']) {
   for (const [reason, verdict] of [
+    ['storage failure during handling', () => { throw Object.assign(new Error('failed'), { code: 5001, data: { reason: 'storage_unavailable' } }) }],
+    ['storage failure without code', () => { throw Object.assign(new Error('failed'), { data: { reason: 'storage_unavailable' } }) }],
     ['uncertain delivery', () => ({ status: 'rejected' })],
     ['timeout', () => { throw new Error('timeout') }],
     ['permission refusal', () => { throw Object.assign(new Error('permission denied'), { data: { reason: 'forbidden' } }) }],
@@ -3128,4 +3132,36 @@ test('a short bulleted list gets a spoken summary even below the word threshold'
   h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Options:\n- Online\n- In person\nWhich works?' } })
   await h.advance(1200)
   assert.match(clientTexts(h.socket)[0], /^\[Spoken summary.*\nOptions:[\s\S]*Which works\?$/)
+})
+
+test('a fresh tool ID during a pending steer cannot overwrite the timeout warning', async t => {
+  const answer = deferred()
+  const h = harness(t, { rpc: () => answer.promise })
+  await h.engine.start()
+  h.event({ type: 'run.started', session_id: 'focused-chat' })
+  h.input('Actually, use Monday instead.')
+  h.tool('steer_hermes', { message: 'Use Monday' }, 'first')
+  await h.advance(450)
+  h.tool('steer_hermes', { message: 'Use Monday' }, 'retry')
+  answer.reject(new Error('timeout'))
+  await h.advance(600)
+  assert.deepEqual(h.calls.map(c => c.method), ['session.steer'])
+  assert.match(h.engine.getState().lastError, /Correction unconfirmed/)
+  assert.equal(h.engine.getState().unconfirmedCorrection, 'Actually, use Monday instead.')
+})
+
+test('a duplicate steer waiting on delivery cannot take the next sentence', async t => {
+  const answer = deferred()
+  const h = harness(t, { rpc: () => answer.promise })
+  await h.engine.start()
+  h.event({ type: 'run.started', session_id: 'focused-chat' })
+  h.input('Actually, use Monday instead.')
+  h.tool('steer_hermes', { message: 'Use Monday' }, 'first')
+  await h.advance(450)
+  h.tool('steer_hermes', { message: 'Use Monday' }, 'retry')
+  h.input(' Another question.')
+  answer.resolve({ status: 'queued' })
+  await h.advance(600)
+  assert.deepEqual(h.calls.map(c => c.method), ['session.steer'])
+  assert.equal(h.engine.getState().rantBuffer, ' Another question.')
 })
