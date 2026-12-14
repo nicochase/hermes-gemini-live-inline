@@ -43,7 +43,7 @@ config_schema:
     choices: [minimal, low, medium, high]
   silence_duration_ms:
     type: int
-    default: 1800
+    default: 900
     label: "Pause before answering (ms)"
     description: "How long you can pause before the voice takes its turn (400 to 5000)."
   log_all_turns:

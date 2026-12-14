@@ -107,7 +107,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "voice": DEFAULT_VOICE,
     "proactive_video": True,
     "thinking_level": "minimal",
-    "silence_duration_ms": 1800,
+    "silence_duration_ms": 900,
     "google_search": False,
     "instructions": "",
     "log_all_turns": True,
@@ -902,7 +902,9 @@ def build_setup(settings: Optional[dict[str, Any]] = None, *, history: Any = Non
         realtime["automaticActivityDetection"] = {"disabled": True}
     else:
         realtime["automaticActivityDetection"] = {
-            "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+            # LOW keeps resetting on room noise, so only deliberately long pauses ask for it.
+            "endOfSpeechSensitivity": ("END_SENSITIVITY_LOW" if opts["silence_duration_ms"] > 1400
+                                       else "END_SENSITIVITY_HIGH"),
             "silenceDurationMs": opts["silence_duration_ms"],
         }
 

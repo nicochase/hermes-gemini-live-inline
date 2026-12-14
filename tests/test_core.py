@@ -141,8 +141,8 @@ def test_default_setup():
     assert setup["proactivity"] == {"proactiveVideo": True}
     assert setup["realtimeInputConfig"] == {
         "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO",
-        "automaticActivityDetection": {"endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
-                                       "silenceDurationMs": 1800},
+        "automaticActivityDetection": {"endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+                                       "silenceDurationMs": 900},
     }
     assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
     assert setup["contextWindowCompression"] == {"slidingWindow": {}}
@@ -177,10 +177,20 @@ def test_rant_lock_disables_server_vad():
     assert rtc["turnCoverage"] == "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"
 
 
-@pytest.mark.parametrize("given,expected", [(100, 400), (1800, 1800), (99999, 5000), ("bad", 1800)])
+@pytest.mark.parametrize("given,expected", [(100, 400), (1800, 1800), (99999, 5000), ("bad", 900)])
 def test_silence_is_clamped(given, expected):
     rtc = core.build_setup(silence_duration_ms=given)["realtimeInputConfig"]
     assert rtc["automaticActivityDetection"]["silenceDurationMs"] == expected
+
+
+@pytest.mark.parametrize("overrides,silence,sensitivity", [
+    ({}, 900, "END_SENSITIVITY_HIGH"),
+    ({"silence_duration_ms": 1400}, 1400, "END_SENSITIVITY_HIGH"),
+    ({"silence_duration_ms": 2000}, 2000, "END_SENSITIVITY_LOW"),
+])
+def test_end_of_speech_follows_pause_length(overrides, silence, sensitivity):
+    vad = core.build_setup(**overrides)["realtimeInputConfig"]["automaticActivityDetection"]
+    assert vad == {"silenceDurationMs": silence, "endOfSpeechSensitivity": sensitivity}
 
 
 @pytest.mark.parametrize("level", ["low", "medium", "high"])
@@ -542,7 +552,7 @@ def test_routes(monkeypatch, config):
     client = TestClient(app)
     status = client.get("/status").json()
     assert status["key_found"] is False and "ok" in status["screen_capture"]
-    assert status["settings"]["silence_duration_ms"] == 1800
+    assert status["settings"]["silence_duration_ms"] == 900
     assert client.get("/models").json()["ok"] is False
     assert client.post("/session", json={}).status_code == 412
     assert client.get("/settings").json()["settings"]["model"] == "gemini-4-live"

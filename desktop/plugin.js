@@ -1800,6 +1800,10 @@ function statusText(state, agentName) {
     return `${agentName} is talking`
   }
 
+  if (state.activeDelegation?.status === 'running') {
+    return `${agentName} is working...`
+  }
+
   return state.muted ? `${agentName} is muted` : `${agentName} is listening`
 }
 
@@ -2507,7 +2511,7 @@ const SETTING_DEFAULTS = {
   voice: 'Kore',
   thinking_level: 'minimal',
   delegation_mode: 'engine_first',
-  silence_duration_ms: 1800,
+  silence_duration_ms: 900,
   settle_ms: 450,
   default_rant_lock: false,
   log_all_turns: true,
