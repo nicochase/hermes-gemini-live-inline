@@ -1006,9 +1006,22 @@ function createInlineLiveEngine(deps) {
     for (const call of calls) {
       if (!call?.name) continue
       const supported = INLINE_LIVE_TOOLS.has(call.name)
+      const run = connection.run
+      const repeatedId = call.id && run.toolIds.has(call.id)
+      if (supported && call.id) run.toolIds.add(call.id)
+      // A retry can have a fresh ID. Never let its settle window consume the
+      // next utterance after the previous transcript has already been sent.
+      const needsSpeech = run.delegationMode === 'engine_first' &&
+        (call.name === 'ask_hermes' || call.name === 'steer_hermes')
+      const consumed = needsSpeech && submittedUtterance === utterance && !state.rantBuffer.trim()
+      const inFlight = needsSpeech && run.submittingTranscript && run.submittingTranscript === state.rantBuffer
+      if (supported && (repeatedId || consumed || inFlight)) {
+        responses.push({ id: call.id, name: call.name, scheduling: 'SILENT',
+          response: { status: consumed ? 'already_submitted' : 'duplicate' } })
+        continue
+      }
       responses.push({ id: call.id, name: call.name, response: supported ? { status: 'pending' } : { error: 'Unknown tool' } })
-      if (!supported || (call.id && connection.run.toolIds.has(call.id))) continue
-      if (call.id) connection.run.toolIds.add(call.id)
+      if (!supported) continue
       fresh.push(call)
     }
     if (responses.length) send(connection, { toolResponse: { functionResponses: responses } })

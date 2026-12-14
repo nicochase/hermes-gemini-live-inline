@@ -3011,3 +3011,40 @@ test('an unexpected socket close resumes once without replaying a submitted task
   h.record(new Float32Array(2048).fill(0.25))
   assert.ok(h.socket.frames.at(-1).realtimeInput.audio.data)
 })
+
+test('a delayed tool retry cannot take the next sentence during transcription settle', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Check my calendar for Friday.')
+  h.tool('ask_hermes', { request: 'Check Friday' }, 'original')
+  await h.advance(450)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  h.tool('ask_hermes', { request: 'Review the schedule' }, 'retry')
+  const response = h.socket.frames.at(-1).toolResponse.functionResponses[0]
+  h.input('Actually, check Monday instead.')
+  await h.advance(450)
+  assert.equal(h.calls.length, 1)
+  assert.equal(response.scheduling, 'SILENT')
+  assert.equal(response.response.status, 'already_submitted')
+  h.tool('steer_hermes', { message: 'Monday' }, 'correction')
+  await h.advance(450)
+  assert.deepEqual(h.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Check my calendar for Friday.'],
+    ['session.steer', 'Actually, check Monday instead.'],
+  ])
+})
+
+test('a retry during gateway admission leaves subsequent speech for its own turn', async t => {
+  const reply = deferred()
+  const h = harness(t, { rpc: () => reply.promise })
+  await h.engine.start()
+  h.input('Check the Friday meeting.')
+  h.tool('ask_hermes', { request: 'Friday' }, 'first')
+  await h.advance(450)
+  h.tool('ask_hermes', { request: 'Check Friday again' }, 'retry')
+  h.input('Actually, Monday instead.')
+  reply.resolve({ status: 'started' })
+  await h.advance(500)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.engine.getState().rantBuffer, 'Actually, Monday instead.')
+})
