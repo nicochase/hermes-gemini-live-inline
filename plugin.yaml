@@ -1,0 +1,104 @@
+name: gemini-live-inline
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: "Inline Gemini Live voice and vision for Hermes: talk in the open chat, share screen or camera, delegate work to your agent. Bring your own Gemini API key."
+author: nicochase
+license: MIT
+homepage: https://github.com/nicochase/hermes-gemini-live-inline
+kind: standalone
+requires_hermes: ">=0.22.5"
+tags: [voice, vision, gemini, realtime, desktop]
+platforms:
+  - linux
+  - macos
+  - windows
+provides_tools: []
+provides_hooks: []
+requires_env: []
+config_schema:
+  api_key:
+    type: secret
+    env: GEMINI_LIVE_API_KEY
+    label: "Gemini API key"
+    description: "From aistudio.google.com/apikey. Optional if GEMINI_API_KEY or GOOGLE_API_KEY is already set for this profile."
+  model:
+    type: str
+    default: gemini-4-live
+    label: "Live model"
+  voice:
+    type: str
+    default: Kore
+    label: "Voice"
+  proactive_video:
+    type: bool
+    default: true
+    label: "Proactive video"
+    description: "Let the voice speak up when something relevant appears on your screen or camera."
+  thinking_level:
+    type: str
+    default: minimal
+    label: "Thinking level"
+    description: "minimal answers fastest; low, medium and high reason longer in the background."
+    choices: [minimal, low, medium, high]
+  silence_duration_ms:
+    type: int
+    default: 1800
+    label: "Pause before answering (ms)"
+    description: "How long you can pause before the voice takes its turn (400 to 5000)."
+  log_all_turns:
+    type: bool
+    default: true
+    label: "Log every spoken turn"
+    description: "Save what you and the voice say in the chat, including turns it answers itself."
+  google_search:
+    type: bool
+    default: false
+    label: "Google Search grounding"
+    description: "Let the voice look up quick facts itself with Google Search."
+  instructions:
+    type: str
+    default: ""
+    label: "Extra instructions"
+    description: "Added after your Hermes voice instructions on every call."
+  delegation_mode:
+    type: str
+    default: engine_first
+    label: "Delegation"
+    description: "engine_first sends every task and question to your agent; balanced lets the voice answer chit-chat and general knowledge itself."
+    choices: [engine_first, balanced]
+  default_video_mode:
+    type: str
+    default: "off"
+    label: "Video when a call starts"
+    choices: ["off", screen, webcam]
+  default_rant_lock:
+    type: bool
+    default: false
+    label: "Start calls with rant lock"
+    description: "Keep your turn open until you release it."
+  settle_ms:
+    type: int
+    default: 450
+    label: "Transcript settle time (ms)"
+    description: "Wait for the last words of your transcript before handing work over (150 to 1500)."
+  video_fps:
+    type: float
+    default: 1.0
+    label: "Video frames per second"
+    description: "0.5 to 2."
+  screen_max_width:
+    type: int
+    default: 1280
+    label: "Screen frame width (px)"
+    description: "Longest side of a shared screen frame (640 to 1920)."
+  screen_quality:
+    type: int
+    default: 82
+    label: "Screen frame quality"
+    description: "JPEG quality (40 to 95)."
+  fallback_to_default_key:
+    type: bool
+    default: true
+    label: "Borrow the default profile's key"
+    description: "Use the default profile's Gemini key when this bot has none of its own."

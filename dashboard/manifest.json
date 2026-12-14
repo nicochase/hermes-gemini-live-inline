@@ -1,0 +1,8 @@
+{
+  "name": "gemini-live-inline",
+  "label": "Gemini Live Inline",
+  "description": "Backend routes for the inline Gemini Live voice and vision plugin. No dashboard tab.",
+  "version": "0.1.0",
+  "tab": { "hidden": true },
+  "api": "plugin_api.py"
+}

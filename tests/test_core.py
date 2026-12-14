@@ -1,0 +1,1448 @@
+"""Backend tests. No network, no real config, no real key, no real screen capture."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import types
+import wave
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+HERMES_AGENT = Path.home() / ".hermes" / "hermes-agent"
+if HERMES_AGENT.is_dir() and str(HERMES_AGENT) not in sys.path:
+    sys.path.append(str(HERMES_AGENT))
+
+core = _load("hermes_gemini_live_inline_core", ROOT / "core.py")
+_REAL_READ_CONFIG, _REAL_SECRET = core._read_config, core._secret
+_REAL_PREVIEW_ASSETS = core._PREVIEW_ASSETS_DIR
+
+FAKE_KEY = "AIza" + "x" * 35
+FAKE_AQ = "AQ." + "Ab8_" * 10
+
+
+REAL_HERMES = os.path.realpath(Path.home() / ".hermes")
+# What a test may read under the real install: code and interpreters, never a profile's data.
+_CODE_DIRS = ("plugins", "hermes-agent", "installs", "tools", "bin", "node")
+_violations: list[str] = []
+_guarding = False
+
+
+def _forbidden(path, writing: bool) -> bool:
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    full = os.path.abspath(os.fsdecode(path))
+    if full.startswith("/Applications/Hermes.app"):
+        return writing
+    if not full.startswith(REAL_HERMES + os.sep):
+        return False
+    top = full[len(REAL_HERMES) + 1:].split(os.sep)[0]
+    return top not in _CODE_DIRS or (writing and top == "hermes-agent")
+
+
+def _audit(event: str, args: tuple) -> None:
+    if not _guarding:
+        return
+    if event == "open":
+        mode, flags = str(args[1] or ""), args[2] or 0
+        writing = bool(set(mode) & set("wax+")) or bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT))
+        targets = args[:1]
+    elif event in ("os.rename", "os.link", "os.symlink"):
+        writing, targets = True, args[:2]
+    elif event in ("os.remove", "os.chmod", "os.mkdir", "os.rmdir", "os.truncate", "sqlite3.connect"):
+        writing, targets = True, args[:1]
+    else:
+        return
+    for target in targets:
+        if _forbidden(target, writing):
+            _violations.append(f"{event} {os.fsdecode(target)}")
+            raise PermissionError("test tried to touch the real Hermes home")
+
+
+sys.addaudithook(_audit)
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path):
+    """Every test runs against a Hermes root under ``tmp_path`` with no credentials in the env."""
+    global _guarding
+    assert not os.path.realpath(tmp_path).startswith(REAL_HERMES + os.sep)
+    root = tmp_path / "isolated-hermes"
+    root.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    for name in core.KEY_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    try:
+        import hermes_constants
+    except ImportError:
+        pass
+    else:
+        monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root)
+        assert hermes_constants.get_default_hermes_root() == root
+    core._voice_cache.clear()
+    core._VOICE_PREVIEW_CACHE.clear()
+    core._CLIP_CACHE.clear()
+    # No test sees the clips that ship with the plugin unless it puts its own here.
+    monkeypatch.setattr(core, "_PREVIEW_ASSETS_DIR", tmp_path / "voice-previews")
+    _violations.clear()
+    _guarding = True
+    yield root
+    _guarding = False
+    assert not _violations
+
+
+@pytest.fixture(autouse=True)
+def config(monkeypatch):
+    cfg: dict = {}
+    monkeypatch.setattr(core, "_read_config", lambda: cfg)
+    monkeypatch.setattr(core, "_secret", lambda name: "")
+    return cfg
+
+
+def _settings_in(cfg: dict, **values) -> None:
+    cfg["plugins"] = {"entries": {core.PLUGIN_ID: {"settings": values}}}
+
+
+def _text(setup: dict) -> str:
+    return setup["systemInstruction"]["parts"][0]["text"]
+
+
+def test_endpoints_are_v1beta():
+    assert core.TOKEN_URL.endswith("/v1beta/auth_tokens")
+    assert core.MODELS_URL.endswith("/v1beta/models")
+    assert ".v1beta.GenerativeService.BidiGenerateContentConstrained" in core.WS_URL
+
+
+def test_default_setup():
+    setup = core.build_setup()
+    assert setup["model"] == "models/gemini-4-live"
+    generation = setup["generationConfig"]
+    assert generation["responseModalities"] == ["AUDIO"]
+    assert generation["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Kore"
+    assert "thinkingConfig" not in generation
+    assert setup["proactivity"] == {"proactiveVideo": True}
+    assert setup["realtimeInputConfig"] == {
+        "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO",
+        "automaticActivityDetection": {"endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
+                                       "silenceDurationMs": 1800},
+    }
+    assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
+    assert setup["contextWindowCompression"] == {"slidingWindow": {}}
+    assert setup["sessionResumption"] == {}
+    assert "proactiveAudio" not in str(setup)
+
+
+def test_three_non_blocking_tools_and_search():
+    tools = core.build_setup()["tools"]
+    declarations = tools[0]["functionDeclarations"]
+    assert [d["name"] for d in declarations] == ["ask_hermes", "steer_hermes", "cancel_hermes"]
+    assert all(d["behavior"] == "NON_BLOCKING" for d in declarations)
+    assert declarations[0]["parameters"]["required"] == ["request"]
+    assert declarations[1]["parameters"]["required"] == ["message"]
+    assert "parameters" not in declarations[2]
+    assert set(declarations[0]["parameters"]["properties"]) == {"request", "visual_context"}
+    assert len(tools) == 1
+    assert core.build_setup(google_search=True)["tools"][1] == {"googleSearch": {}}
+    assert len(core.build_setup(google_search=True, no_search=True)["tools"]) == 1
+
+
+def test_proactive_video_off():
+    setup = core.build_setup(proactive_video=False)
+    assert "proactivity" not in setup
+    assert "turnCoverage" not in setup["realtimeInputConfig"]
+    assert "Proactive video" not in _text(setup)
+
+
+def test_rant_lock_disables_server_vad():
+    rtc = core.build_setup(rant_lock=True)["realtimeInputConfig"]
+    assert rtc["automaticActivityDetection"] == {"disabled": True}
+    assert rtc["turnCoverage"] == "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"
+
+
+@pytest.mark.parametrize("given,expected", [(100, 400), (1800, 1800), (99999, 5000), ("bad", 1800)])
+def test_silence_is_clamped(given, expected):
+    rtc = core.build_setup(silence_duration_ms=given)["realtimeInputConfig"]
+    assert rtc["automaticActivityDetection"]["silenceDurationMs"] == expected
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high"])
+def test_thinking_level_sent_above_minimal(level):
+    generation = core.build_setup(thinking_level=level)["generationConfig"]
+    assert generation["thinkingConfig"] == {"thinkingLevel": level.upper()}
+
+
+def test_thinking_level_minimal_or_unknown_is_omitted():
+    for level in ("minimal", "xhigh"):
+        assert "thinkingConfig" not in core.build_setup(thinking_level=level)["generationConfig"]
+
+
+def test_saved_settings_apply_and_overrides_win(config):
+    _settings_in(config, voice="Puck", thinking_level="high", silence_duration_ms=2500,
+                 proactive_video=False)
+    setup = core.build_setup()
+    assert setup["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert setup["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"] == 2500
+    assert "proactivity" not in setup
+    voice = core.build_setup(voice="Zephyr")["generationConfig"]["speechConfig"]["voiceConfig"]
+    assert voice["prebuiltVoiceConfig"]["voiceName"] == "Zephyr"
+
+
+def test_persona_falls_back_to_gpt_live(config):
+    config["voice"] = {"gpt_live": {"instructions": "You are Atlas."}}
+    assert _text(core.build_setup()).startswith("You are Atlas.")
+    config["voice"]["instructions"] = "You are Primary."
+    text = _text(core.build_setup())
+    assert text.startswith("You are Primary.") and "You are Atlas." not in text
+
+
+def test_policy_history_and_context(config):
+    _settings_in(config, instructions="Call me boss.")
+    text = _text(core.build_setup(
+        history=[{"role": "user", "text": "check the lead log"}, {"role": "system", "text": "hidden"},
+                 {"role": "assistant", "content": [{"text": "on it"}]}],
+        context={"chat_title": "Leads", "active_task": {"request": "pull the report"}}))
+    for needle in ("No backchannels", "SAME", "steer_hermes", "[Task result", "visual_context",
+                   "Call me boss.", "User: check the lead log", "You: on it", "“Leads”",
+                   "pull the report"):
+        assert needle in text
+    assert "hidden" not in text
+
+
+def test_resume_handle_in_setup():
+    assert core.build_setup(resume_handle="abcdefgh")["sessionResumption"] == {"handle": "abcdefgh"}
+
+
+def test_create_session_mints_single_use_token(monkeypatch):
+    sent = {}
+
+    def fake(url, key, body=None):
+        sent.update(url=url, key=key, body=body)
+        return {"name": "auth_tokens/fake"}
+
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY if name == "GEMINI_LIVE_API_KEY" else "")
+    monkeypatch.setattr(core, "_google_request", fake)
+    session = core.create_session({"proactive_video": True, "rant_lock": True, "thinking_level": "low",
+                                   "resume_handle": "handle-12345"})
+    assert set(session) == {"token", "ws_url", "expires_at", "resumed", "rant_lock",
+                            *core.DEFAULT_SETTINGS}
+    assert session["rant_lock"] and session["resumed"] and session["thinking_level"] == "low"
+    assert sent["url"] == core.TOKEN_URL
+    body = sent["body"]
+    assert body["uses"] == 1 and body["expireTime"].endswith("Z")
+    setup = body["bidiGenerateContentSetup"]
+    assert setup["realtimeInputConfig"]["automaticActivityDetection"] == {"disabled": True}
+    assert FAKE_KEY not in str(body) and FAKE_KEY not in str(session)
+
+
+def test_create_session_errors(monkeypatch):
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({})
+    assert missing.value.status == 412
+    with pytest.raises(core.GeminiApiError) as bad:
+        core.create_session({"model": "../evil model"})
+    assert bad.value.status == 400
+
+
+def test_key_resolution_order(config, monkeypatch):
+    values = {"GOOGLE_API_KEY": "g", "GEMINI_API_KEY": "m"}
+    monkeypatch.setattr(core, "_secret", lambda name: values.get(name, ""))
+    assert core.resolve_api_key() == ("m", "GEMINI_API_KEY")
+    values["GEMINI_LIVE_API_KEY"] = "l"
+    assert core.resolve_api_key() == ("l", "GEMINI_LIVE_API_KEY")
+    _settings_in(config, api_key="from-setting")
+    assert core.resolve_api_key() == ("from-setting", "plugin setting api_key")
+    assert "api_key" not in core.load_settings()
+
+
+def test_no_credential_file_is_read(monkeypatch, isolated_home):
+    (isolated_home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)  # outside Hermes
+    monkeypatch.setattr(core, "_secret", _REAL_SECRET)
+    assert core.resolve_api_key() == ("", "")
+    monkeypatch.setenv("GEMINI_API_KEY", f"  {FAKE_AQ} ")
+    assert core.resolve_api_key() == (FAKE_AQ, "GEMINI_API_KEY")
+    source = (ROOT / "core.py").read_text()
+    for gone in ("dotenv", "resolve_provider_secret", "save_env_value", "set_api_key"):
+        assert gone not in source
+
+
+def test_scrub():
+    text = core.scrub(f"bad {FAKE_KEY} and {FAKE_AQ} at ?access_token=zzz auth_tokens/abcdef123456 raw",
+                      "raw")
+    for leaked in (FAKE_KEY, FAKE_AQ, "zzz", "abcdef123456", " raw"):
+        assert leaked not in text
+
+
+def test_http_error_is_scrubbed(monkeypatch):
+    import io
+    import urllib.error
+
+    def boom(req, timeout):
+        body = io.BytesIO(f'{{"error":{{"message":"API key {FAKE_AQ} invalid"}}}}'.encode())
+        raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, body)
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", boom)
+    with pytest.raises(core.GeminiApiError) as err:
+        core._google_request(core.TOKEN_URL, FAKE_AQ, {"a": 1})
+    assert err.value.status == 400 and FAKE_AQ not in str(err.value)
+
+
+def test_list_live_models_filters_and_pages(monkeypatch):
+    pages = [
+        {"models": [{"name": "models/b-live", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                    {"name": "models/text", "supportedGenerationMethods": ["generateContent"]}],
+         "nextPageToken": "2"},
+        {"models": [{"name": "models/a-live", "displayName": "A",
+                     "supportedGenerationMethods": ["bidiGenerateContent"]}]},
+    ]
+    monkeypatch.setattr(core, "_google_request", lambda url, key, body=None: pages.pop(0))
+    assert core.list_live_models("k") == [{"id": "a-live", "label": "A"}, {"id": "b-live", "label": "b-live"}]
+
+
+def test_save_settings(config, monkeypatch):
+    written = {}
+    monkeypatch.setattr(core, "_write_setting", written.__setitem__)
+    result = core.save_settings({"voice": "Puck", "silence_duration_ms": "2000", "api_key": FAKE_KEY})
+    assert result["ok"] and written == {"voice": "Puck", "silence_duration_ms": 2000}
+    assert result["ignored"] == ["api_key"] and FAKE_KEY not in str(result)
+    written.clear()
+    bad = core.save_settings({"voice": "Puck", "thinking_level": "max"})
+    assert not bad["ok"] and written == {}
+
+
+def test_save_settings_reports_writer_failure(monkeypatch):
+    def refuse(key, value):
+        raise PermissionError("managed install")
+
+    monkeypatch.setattr(core, "_write_setting", refuse)
+    result = core.save_settings({"voice": "Puck"})
+    assert not result["ok"] and "managed install" in result["error"]
+
+
+# ── screen frame ────────────────────────────────────────────────────────────────────────────────
+
+def _fake_tools(calls, output=b"\xff\xd8jpeg"):
+    def run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        Path(cmd[-1]).write_bytes(output)
+        return subprocess.CompletedProcess(cmd, 0)
+    return run
+
+
+def test_capture_screen_frame(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: True)
+    monkeypatch.setattr(core.subprocess, "run", _fake_tools(calls))
+    result = core.capture_screen_frame()
+    assert result == {"ok": True, "data": base64.b64encode(b"\xff\xd8jpeg").decode(),
+                      "mimeType": "image/jpeg", "bytes": 6, "source": "display:1"}
+    (shot, shot_kw), (sips, _) = calls
+    assert shot[:-1] == ["/usr/sbin/screencapture", "-x", "-D", "1", "-t", "jpg"]
+    assert shot_kw["timeout"] == 4
+    assert sips[1:3] == ["-Z", "1280"] and sips[sips.index("formatOptions") + 1] == "82"
+    assert not Path(shot[-1]).exists() and not Path(sips[-1]).exists()
+
+
+@pytest.mark.parametrize("source,flags,resolved", [
+    (None, ["-D", "1"], "display:1"),
+    ("", ["-D", "1"], "display:1"),
+    ("display:2", ["-D", "2"], "display:2"),
+    ("window:78274", ["-l", "78274", "-o"], "window:78274"),
+])
+def test_capture_source_args(monkeypatch, source, flags, resolved):
+    calls = []
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: True)
+    monkeypatch.setattr(core.subprocess, "run", _fake_tools(calls))
+    result = core.capture_screen_frame(source)
+    assert result["ok"] and result["source"] == resolved
+    assert calls[0][0][1:-1] == ["-x", *flags, "-t", "jpg"]
+
+
+@pytest.mark.parametrize("source", [
+    "window:1; rm -rf /", "display:1 && id", "window:$(id)", "display:1\n", "window:-l", "display:0",
+    "display:100", "window:12345678901", "window:\u0661", "screen:1", "-R0,0,1,1", "../etc", 7,
+])
+def test_capture_rejects_bad_source(monkeypatch, source):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: True)
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("must not run"))
+    assert core.capture_screen_frame(source) == {"ok": False, "error": "Invalid screen source id."}
+
+
+def test_capture_closed_window_says_so(monkeypatch):
+    def run(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: True)
+    monkeypatch.setattr(core.subprocess, "run", run)
+    assert "may be closed" in core.capture_screen_frame("window:5")["error"]
+    assert "may be closed" not in core.capture_screen_frame()["error"]
+
+
+# ── screen sources ──────────────────────────────────────────────────────────────────────────────
+
+def _window(window_id, owner="Google Chrome", title="Kanban", **extra):
+    return {"window_id": window_id, "layer": 0, "owner": owner, "title": title, "alpha": 1.0,
+            "x": window_id, "y": 0, "width": 800, "height": 600, **extra}
+
+
+def _fake_lister(monkeypatch, tmp_path, payload, calls=None):
+    binary = tmp_path / "list-sources"
+    binary.write_text("")
+    binary.chmod(0o755)
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "_LIST_BINARY", binary)
+
+    def run(cmd, **kwargs):
+        if calls is not None:
+            calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload).encode())
+
+    monkeypatch.setattr(core.subprocess, "run", run)
+    return binary
+
+
+def test_list_screen_sources(monkeypatch, tmp_path):
+    calls = []
+    payload = {
+        "displays": [{"width": 2560, "height": 1440}, {"width": 1920, "height": 1080}],
+        "windows": [
+            _window(78274),
+            _window(78274),
+            _window(2, owner="Finder", title=""),
+            _window(3, owner="Notes", title="Notes"),
+            _window(4, owner="Dock"),
+            _window(5, owner="Window Server"),
+            _window(6, owner="Control Center"),
+            _window(7, owner="Notification Center"),
+            _window(8, owner=""),
+            _window(9, layer=25),
+            _window(10, width=119),
+            _window(11, height=79),
+            _window(12, alpha=0),
+        ],
+    }
+    binary = _fake_lister(monkeypatch, tmp_path, payload, calls)
+    result = core.list_screen_sources()
+    assert calls == [[str(binary)]] and result["ok"]
+    assert result["displays"][0] == {"id": "display:1", "kind": "display", "display_index": 1,
+                                     "label": "Display 1 (2560×1440)", "width": 2560, "height": 1440}
+    assert [d["id"] for d in result["displays"]] == ["display:1", "display:2"]
+    assert result["windows"][0] == {"id": "window:78274", "kind": "window", "window_id": 78274,
+                                    "owner": "Google Chrome", "title": "Kanban",
+                                    "label": "Google Chrome · Kanban"}
+    assert [(w["window_id"], w["label"]) for w in result["windows"][1:]] == [(2, "Finder"), (3, "Notes")]
+
+
+def test_list_screen_sources_caps_windows(monkeypatch, tmp_path):
+    _fake_lister(monkeypatch, tmp_path, {"displays": [{"width": 1, "height": 1}],
+                                         "windows": [_window(i) for i in range(1, 50)]})
+    windows = core.list_screen_sources()["windows"]
+    assert len(windows) == 30 and windows[-1]["window_id"] == 30
+
+
+def test_list_screen_sources_uses_script_without_binary(monkeypatch, tmp_path):
+    calls = []
+    _fake_lister(monkeypatch, tmp_path, {"displays": [{"width": 10, "height": 10}], "windows": []}, calls)
+    monkeypatch.setattr(core, "_LIST_BINARY", tmp_path / "missing")
+    monkeypatch.setattr(core, "_SWIFT_TOOLCHAINS", (str(tmp_path),))
+    assert core.list_screen_sources()["ok"]
+    assert calls == [["/usr/bin/swift", str(core._LIST_SCRIPT)]]
+
+
+def test_list_screen_sources_falls_back_to_main_display(monkeypatch, tmp_path):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "_LIST_BINARY", tmp_path / "missing")
+    monkeypatch.setattr(core, "_SWIFT_TOOLCHAINS", ())
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("nothing to run"))
+    result = core.list_screen_sources()
+    assert result["ok"] and result["windows"] == []
+    assert [(d["id"], d["label"]) for d in result["displays"]] == [("display:1", "Display 1")]
+
+
+def test_list_screen_sources_off_macos(monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "linux")
+    result = core.list_screen_sources()
+    assert not result["ok"] and result["displays"] == result["windows"] == []
+
+
+@pytest.mark.parametrize("failure", [subprocess.TimeoutExpired("x", 4),
+                                     subprocess.CalledProcessError(1, "x"), FileNotFoundError()])
+def test_capture_failure_is_clean(monkeypatch, failure):
+    made = []
+
+    def run(cmd, **kwargs):
+        made.append(Path(cmd[-1]))
+        made[-1].write_bytes(b"partial")
+        raise failure
+
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: None)
+    monkeypatch.setattr(core.subprocess, "run", run)
+    result = core.capture_screen_frame()
+    assert not result["ok"] and "Screen Recording" in result["error"]
+    assert not made[0].exists()
+
+
+def test_capture_without_permission_does_not_run(monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "screen_access", lambda: False)
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("must not capture"))
+    result = core.capture_screen_frame()
+    assert not result["ok"] and "Screen Recording" in result["error"]
+
+
+def test_capture_off_macos(monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "linux")
+    assert not core.capture_screen_frame()["ok"]
+
+
+# ── routes and registration ─────────────────────────────────────────────────────────────────────
+
+def test_routes(monkeypatch, config):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _load("glive_inline_plugin_api", ROOT / "dashboard" / "plugin_api.py")
+    # The previous revision can still exist in sys.modules during a hot remount.
+    assert api.core is not core
+    monkeypatch.setattr(api.core, "_read_config", lambda: config)
+    monkeypatch.setattr(api.core, "_secret", lambda name: "")
+    paths = {(method, route.path) for route in api.router.routes for method in route.methods}
+    assert paths == {("GET", "/status"), ("GET", "/models"), ("POST", "/session"),
+                     ("GET", "/profiles"), ("POST", "/log-turn"),
+                     ("GET", "/screen-sources"), ("GET", "/screen-frame"), ("GET", "/settings"),
+                     ("POST", "/settings"), ("GET", "/voices"),
+                     ("POST", "/copy-settings"), ("POST", "/voice-preview")}
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    status = client.get("/status").json()
+    assert status["key_found"] is False and "ok" in status["screen_capture"]
+    assert status["settings"]["silence_duration_ms"] == 1800
+    assert client.get("/models").json()["ok"] is False
+    assert client.post("/session", json={}).status_code == 412
+    assert client.get("/settings").json()["settings"]["model"] == "gemini-4-live"
+    assert client.post("/settings", json={"thinking_level": "max"}).status_code == 400
+
+    seen = []
+    monkeypatch.setattr(api.core, "capture_screen_frame", lambda *args: seen.append(args) or {"ok": True})
+    monkeypatch.setattr(api.core, "list_screen_sources", lambda: {"ok": True, "displays": [], "windows": []})
+    assert client.get("/screen-sources").json() == {"ok": True, "displays": [], "windows": []}
+    client.get("/screen-frame")
+    client.get("/screen-frame", params={"source": "window:5", "max_width": 99999, "quality": 1})
+    client.get("/screen-frame", params={"max_width": 1, "quality": 100})
+    assert seen == [(None, 1280, 82), ("window:5", 1920, 30), (None, 320, 95)]
+
+
+def test_register_adds_cli_command():
+    plugin = _load("glive_inline_plugin", ROOT / "__init__.py")
+    seen = {}
+
+    class Ctx:
+        def register_cli_command(self, **kwargs):
+            seen.update(kwargs)
+
+    plugin.register(Ctx())
+    assert seen["name"] == "gemini-live-inline"
+    import argparse
+    parser = argparse.ArgumentParser()
+    seen["setup_fn"](parser)
+    assert parser.parse_args(["doctor"]).func is seen["handler_fn"]
+
+
+# ── result policy and log_all_turns ─────────────────────────────────────────────────────────────
+
+def test_result_policy_is_verbatim_and_still_delegates():
+    text = _text(core.build_setup())
+    for needle in ('starting "[Task result"', "ALWAYS speak it", "keep every name, number",
+                   "No lead-in or filler", "call ask_hermes in the SAME turn",
+                   "follow-up action still goes through ask_hermes"):
+        assert needle in text
+
+
+def test_log_all_turns_defaults_on(config, monkeypatch):
+    assert core.DEFAULT_SETTINGS["log_all_turns"] is True
+    assert core.load_settings()["log_all_turns"] is True
+    written = {}
+    monkeypatch.setattr(core, "_write_setting", written.__setitem__)
+    assert core.save_settings({"log_all_turns": "off"})["ok"] and written == {"log_all_turns": False}
+    manifest = (ROOT / "plugin.yaml").read_text()
+    assert "  log_all_turns:\n    type: bool\n    default: true\n" in manifest
+
+
+# ── profiles and transcript (real Hermes, temp home) ────────────────────────────────────────────
+
+@pytest.fixture
+def home(monkeypatch, tmp_path):
+    """A throwaway Hermes root with one named profile, real config and secret reads."""
+    pytest.importorskip("hermes_state")
+    root = tmp_path / "hermes"
+    for folder in (root, root / "profiles" / "alpha", root / "profiles" / "zz-scratch"):
+        folder.mkdir(parents=True)
+        (folder / "config.yaml").write_text("{}\n")
+    import hermes_constants
+    # A fixture inside ~/.hermes otherwise resolves to the real installation root.
+    monkeypatch.setattr(hermes_constants, "_get_platform_default_hermes_home", lambda: root)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    assert hermes_constants.get_default_hermes_root() == root
+    assert core.profile_home("alpha") == root / "profiles" / "alpha"
+    for name in core.KEY_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(core, "_read_config", _REAL_READ_CONFIG)
+    monkeypatch.setattr(core, "_secret", _REAL_SECRET)
+    return root
+
+
+def _new_chat(folder: Path, session_id: str) -> None:
+    from hermes_state import SessionDB
+    with SessionDB(db_path=folder / "state.db") as db:
+        db.create_session(session_id, "desktop")
+
+
+def _rows(folder: Path, session_id: str) -> list[tuple[str, str]]:
+    import sqlite3
+    with sqlite3.connect(folder / "state.db") as db:
+        return db.execute("SELECT role, content FROM messages WHERE session_id = ? ORDER BY id",
+                          (session_id,)).fetchall()
+
+
+def test_log_voice_turn_writes_both_sides(home):
+    _new_chat(home, "chat-1")
+    assert core.log_voice_turn("chat-1", " what time is it ", "Half past nine.") == {"ok": True, "logged": 2}
+    assert core.log_voice_turn("chat-1", "", "Still here.") == {"ok": True, "logged": 1}
+    assert core.log_voice_turn("chat-1", "thanks", None) == {"ok": True, "logged": 1}
+    assert _rows(home, "chat-1") == [("user", "what time is it"), ("assistant", "Half past nine."),
+                                     ("assistant", "Still here."), ("user", "thanks")]
+    from hermes_state import SessionDB
+    with SessionDB(db_path=home / "state.db", read_only=True) as db:
+        assert db.get_session("chat-1")["message_count"] == 4
+
+
+def test_log_voice_turn_uses_the_named_profile(home):
+    alpha = home / "profiles" / "alpha"
+    _new_chat(home, "root-chat")
+    _new_chat(alpha, "alpha-chat")
+    assert core.log_voice_turn("alpha-chat", "hi", "hello", "alpha") == {"ok": True, "logged": 2}
+    assert _rows(alpha, "alpha-chat") == [("user", "hi"), ("assistant", "hello")]
+    assert _rows(home, "alpha-chat") == []
+    assert not core.log_voice_turn("root-chat", "hi", "hello", "alpha")["ok"]
+    assert _rows(home, "root-chat") == []
+
+
+def test_log_voice_turn_refusals(home):
+    assert core.log_voice_turn("chat-1", "hi", "")["error"] == "That chat is not saved yet."
+    assert not (home / "state.db").exists()
+    _new_chat(home, "chat-1")
+    for args in (("", "hi", "yo"), (None, "hi", "yo"), ("chat-1", "  ", ""), ("chat-1", 3, None)):
+        result = core.log_voice_turn(*args)
+        assert result["ok"] is False and result["logged"] == 0 and result["error"]
+    assert core.log_voice_turn("ghost", "hi", "yo") == {"ok": False, "logged": 0,
+                                                        "error": "That chat is not saved yet."}
+    assert core.log_voice_turn("chat-1", "hi", "yo", "../x")["ok"] is False
+    assert _rows(home, "chat-1") == [] == _rows(home, "ghost")
+
+
+def test_log_voice_turn_honours_the_setting(home):
+    _new_chat(home, "chat-1")
+    (home / "config.yaml").write_text(
+        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        log_all_turns: false\n")
+    assert core.log_voice_turn("chat-1", "hi", "yo") == {"ok": True, "logged": 0,
+                                                         "skipped": "log_all_turns is off"}
+    assert _rows(home, "chat-1") == []
+
+
+def _fake_gateway(monkeypatch, chats: dict) -> None:
+    """The two things the backend's chat gateway exposes that the turn log uses."""
+    def ensure(chat):
+        from hermes_state import SessionDB
+        folder = Path(chat.get("profile_home") or os.environ["HERMES_HOME"])
+        with SessionDB(db_path=folder / "state.db") as db:
+            if db.get_session(chat["session_key"]) is None:
+                db.create_session(chat["session_key"], "desktop")
+
+    gateway = types.ModuleType("tui_gateway.server")
+    gateway._sessions, gateway._ensure_session_db_row = chats, ensure
+    monkeypatch.setitem(sys.modules, "tui_gateway.server", gateway)
+
+
+def test_log_voice_turn_resolves_an_open_chat_by_runtime_id(home, monkeypatch):
+    alpha = home / "profiles" / "alpha"
+    _fake_gateway(monkeypatch, {"rt-1": {"session_key": "stored-1"},
+                                "rt-2": {"session_key": "stored-2", "profile_home": str(alpha)}})
+    # A chat voice is the first thing to touch: no store, no row.
+    assert core.log_voice_turn("rt-1", "hi", "hello") == {"ok": True, "logged": 2}
+    assert core.log_voice_turn("rt-1", "bye", "") == {"ok": True, "logged": 1}
+    assert _rows(home, "stored-1") == [("user", "hi"), ("assistant", "hello"), ("user", "bye")]
+    assert _rows(home, "rt-1") == []
+    # The chat's own profile wins over the one the call was opened under.
+    assert core.log_voice_turn("rt-2", "yo", "hey", "default") == {"ok": True, "logged": 2}
+    assert _rows(alpha, "stored-2") == [("user", "yo"), ("assistant", "hey")]
+    assert _rows(home, "stored-2") == []
+    assert core.log_voice_turn("rt-unknown", "hi", "yo")["ok"] is False
+
+
+def test_profile_status_and_settings_do_not_cross(home, monkeypatch):
+    alpha = home / "profiles" / "alpha"
+    # The launch process has a key in its environment; alpha has none of its own.
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    assert core.status()["key_found"] is True
+    assert core.status("default")["key_found"] is True
+    assert core.status("alpha")["key_source"] == core.FALLBACK_KEY_SOURCE
+    assert core.save_settings({"fallback_to_default_key": False}, "alpha")["ok"]
+    assert core.status("alpha")["key_found"] is False
+    (alpha / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
+
+    assert core.save_settings({"voice": "Puck"}, "alpha")["settings"]["voice"] == "Puck"
+    assert core.settings_view("alpha")["settings"]["voice"] == "Puck"
+    assert core.settings_view()["settings"]["voice"] == core.DEFAULT_VOICE
+    assert "Puck" in (alpha / "config.yaml").read_text()
+    assert "Puck" not in (home / "config.yaml").read_text()
+
+
+def test_create_session_uses_the_profiles_key_and_settings(home, monkeypatch):
+    alpha = home / "profiles" / "alpha"
+    (alpha / ".env").write_text(f"GEMINI_API_KEY={FAKE_AQ}\n")
+    (alpha / "config.yaml").write_text("voice:\n  instructions: You are Alpha.\n")
+    sent = {}
+
+    def fake(url, key, body=None):
+        sent.update(key=key, body=body)
+        return {"name": "auth_tokens/fake"}
+
+    monkeypatch.setattr(core, "_google_request", fake)
+    core.create_session({"profile": "alpha"})
+    matched_fixture_key = sent["key"] == FAKE_AQ
+    assert matched_fixture_key
+    assert _text(sent["body"]["bidiGenerateContentSetup"]).startswith("You are Alpha.")
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({})
+    assert missing.value.status == 412
+
+
+@pytest.mark.parametrize("name", ["../x", "Alpha", "a/b", "alpha\n", "-x", ".deleted", "x" * 65, 7])
+def test_invalid_profile_ids_are_rejected(name):
+    with pytest.raises(core.GeminiApiError) as err:
+        core.status(name)
+    assert err.value.status == 400
+
+
+def test_unknown_or_deleted_profile_is_rejected(home):
+    with pytest.raises(core.GeminiApiError) as unknown:
+        core.settings_view("nobody")
+    assert unknown.value.status == 404
+    (home / "profiles" / ".deleted").mkdir()
+    (home / "profiles" / ".deleted" / "alpha").write_text("")
+    with pytest.raises(core.GeminiApiError) as gone:
+        core.save_settings({"voice": "Puck"}, "alpha")
+    assert gone.value.status == 404
+
+
+def test_list_profiles(home):
+    alpha = home / "profiles" / "alpha"
+    (alpha / "plugins" / core.PLUGIN_ID).mkdir(parents=True)
+    (alpha / "plugins" / core.PLUGIN_ID / "plugin.yaml").write_text("name: x\n")
+    (alpha / "config.yaml").write_text("plugins:\n  enabled: [gemini-live-inline]\n")
+    (alpha / ".env").write_text(f"GOOGLE_API_KEY={FAKE_KEY}\n")
+    (alpha / "profile.yaml").write_text("display_name: Alpha Bot\n")
+    result = core.list_profiles()
+    assert result["ok"] and FAKE_KEY not in str(result)
+    assert result["profiles"] == [
+        {"name": "default", "display_name": "default", "installed": False, "enabled": False,
+         "key_found": False, "key_source": ""},
+        {"name": "alpha", "display_name": "Alpha Bot", "installed": True, "enabled": True,
+         "key_found": True, "key_source": "GOOGLE_API_KEY"},
+    ]
+
+
+def test_profile_routes(home):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _load("glive_inline_profile_api", ROOT / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    assert [p["name"] for p in client.get("/profiles").json()["profiles"]] == ["default", "alpha"]
+    for path in ("/status", "/settings"):
+        assert client.get(path, params={"profile": "alpha"}).status_code == 200
+        assert client.get(path, params={"profile": "../x"}).status_code == 400
+        assert client.get(path, params={"profile": "nobody"}).status_code == 404
+    saved = client.post("/settings", json={"voice": "Puck", "profile": "alpha"}).json()
+    assert saved["saved"] == ["voice"] and saved["ignored"] == []
+    assert client.post("/settings", params={"profile": "alpha"}, json={"voice": "Zephyr"}).status_code == 200
+    assert client.get("/settings", params={"profile": "alpha"}).json()["settings"]["voice"] == "Zephyr"
+    assert client.post("/session", json={"profile": "../x"}).status_code == 400
+    assert client.post("/session", params={"profile": "nobody"}, json={}).status_code == 404
+
+    _new_chat(home / "profiles" / "alpha", "chat-9")
+    turn = {"session_id": "chat-9", "user_text": "hi", "assistant_text": "yo"}
+    assert client.post("/log-turn", params={"profile": "alpha"}, json=turn).json() == {"ok": True, "logged": 2}
+    unsaved = client.post("/log-turn", json=turn)
+    assert unsaved.status_code == 200 and unsaved.json()["ok"] is False
+
+
+# ── full per-profile settings ───────────────────────────────────────────────────────────────────
+
+NEW_DEFAULTS = {"delegation_mode": "engine_first", "default_video_mode": "off",
+                "default_rant_lock": False, "settle_ms": 450, "video_fps": 1.0,
+                "screen_max_width": 1280, "screen_quality": 82, "fallback_to_default_key": True}
+
+
+def test_new_settings_defaults_reach_status_and_settings():
+    for view in (core.load_settings(), core.status()["settings"], core.settings_view()["settings"]):
+        assert view == core.DEFAULT_SETTINGS
+        assert {key: view[key] for key in NEW_DEFAULTS} == NEW_DEFAULTS
+    view = core.settings_view()
+    assert view["choices"]["delegation_mode"] == ["engine_first", "balanced"]
+    assert view["choices"]["default_video_mode"] == ["off", "screen", "webcam"]
+    assert view["ranges"]["settle_ms"] == [150, 1500]
+
+
+def test_manifest_matches_the_schema():
+    yaml = pytest.importorskip("yaml")
+    schema = yaml.safe_load((ROOT / "plugin.yaml").read_text())["config_schema"]
+    assert {key: entry["default"] for key, entry in schema.items() if key != "api_key"} == core.DEFAULT_SETTINGS
+    for key in ("delegation_mode", "default_video_mode", "thinking_level"):
+        assert schema[key]["default"] in schema[key]["choices"]
+        assert all(isinstance(choice, str) for choice in schema[key]["choices"])
+
+
+@pytest.mark.parametrize("key,given,expected", [
+    ("settle_ms", 0, 150), ("settle_ms", "700", 700), ("settle_ms", 9000, 1500), ("settle_ms", 450.9, 450),
+    ("video_fps", 0.1, 0.5), ("video_fps", "1.5", 1.5), ("video_fps", 60, 2.0),
+    ("screen_max_width", 1, 640), ("screen_max_width", 4000, 1920),
+    ("screen_quality", 1, 40), ("screen_quality", 100, 95),
+])
+def test_numeric_settings_are_clamped(config, monkeypatch, key, given, expected):
+    written = {}
+    monkeypatch.setattr(core, "_write_setting", written.__setitem__)
+    assert core.save_settings({key: given})["ok"] and written == {key: expected}
+    assert type(written[key]) is type(core.DEFAULT_SETTINGS[key])
+    _settings_in(config, **{key: given})
+    assert core.load_settings()[key] == expected
+
+
+@pytest.mark.parametrize("patch", [
+    {"delegation_mode": "always"}, {"default_video_mode": "tv"}, {"default_rant_lock": "maybe"},
+    {"settle_ms": "fast"}, {"settle_ms": True}, {"video_fps": "nan"}, {"screen_quality": [80]},
+    {"fallback_to_default_key": 2},
+])
+def test_bad_values_are_refused(monkeypatch, patch):
+    monkeypatch.setattr(core, "_write_setting", lambda *a: pytest.fail("must not write"))
+    assert not core.save_settings(patch)["ok"]
+
+
+def test_bare_yaml_off_is_the_off_video_mode(config):
+    _settings_in(config, default_video_mode=False)
+    assert core.load_settings()["default_video_mode"] == "off"
+
+
+def test_delegation_mode_changes_the_instruction(config):
+    first = _text(core.build_setup())
+    assert "Delegating (engine first)" in first and "Delegating (balanced)" not in first
+    assert "however small" in first and "{delegation}" not in first
+    _settings_in(config, delegation_mode="balanced")
+    balanced = _text(core.build_setup())
+    assert "Delegating (balanced)" in balanced and "Answer directly, without delegating" in balanced
+    assert "however small" not in balanced
+    for text in (first, balanced):
+        assert "ask_hermes in the SAME turn" in text and "No backchannels" in text
+        assert "Google Search: you may" not in text
+    assert "Delegating (engine first)" in _text(core.build_setup(delegation_mode="engine_first"))
+    assert "Google Search: you may" in _text(core.build_setup(google_search=True))
+
+
+def test_session_returns_saved_settings_and_default_rant_lock(config, monkeypatch):
+    sent = []
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_google_request",
+                        lambda url, key, body=None: sent.append(body) or {"name": "auth_tokens/fake"})
+    saved = {"delegation_mode": "balanced", "default_video_mode": "screen", "default_rant_lock": True,
+             "settle_ms": 600, "video_fps": 2.0, "screen_max_width": 1600, "screen_quality": 70,
+             "fallback_to_default_key": False, "silence_duration_ms": 2200, "google_search": True,
+             "instructions": "Be brief.", "voice": "Puck"}
+    _settings_in(config, **saved)
+    session = core.create_session({})
+    assert {key: session[key] for key in saved} == saved
+    assert session["rant_lock"] is True
+    rtc = sent[-1]["bidiGenerateContentSetup"]["realtimeInputConfig"]
+    assert rtc["automaticActivityDetection"] == {"disabled": True}
+    assert core.create_session({"rant_lock": False})["rant_lock"] is False
+    assert FAKE_KEY not in str(session)
+
+
+# ── default profile key fallback ────────────────────────────────────────────────────────────────
+
+def test_named_bot_borrows_the_default_key(home, monkeypatch):
+    alpha = home / "profiles" / "alpha"
+    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+    for view in (core.status("alpha"), core.settings_view("alpha")):
+        assert view["key_source"] == "default profile fallback" and FAKE_KEY not in str(view)
+    assert core.status("default")["key_source"] == "GEMINI_API_KEY"
+    rows = {row["name"]: row["key_source"] for row in core.list_profiles()["profiles"]}
+    assert rows == {"default": "GEMINI_API_KEY", "alpha": "default profile fallback"}
+
+    used = []
+    monkeypatch.setattr(core, "_google_request",
+                        lambda url, key, body=None: used.append(key) or {"name": "auth_tokens/fake"})
+    session = core.create_session({"profile": "alpha"})
+    borrowed = used == [FAKE_KEY]
+    assert borrowed and FAKE_KEY not in str(session)
+
+    (alpha / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
+    (alpha / ".env").unlink()
+    (alpha / "config.yaml").write_text(
+        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        fallback_to_default_key: false\n")
+    assert core.status("alpha")["key_found"] is False
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({"profile": "alpha"})
+    assert missing.value.status == 412
+
+
+def test_fallback_when_the_process_is_the_named_bot(home, monkeypatch):
+    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
+    assert core.status()["key_source"] == "default profile fallback"
+
+
+def test_no_key_anywhere(home):
+    for name in ("default", "alpha"):
+        assert core.status(name)["key_found"] is False and core.status(name)["key_source"] == ""
+
+
+# ── saving the key ──────────────────────────────────────────────────────────────────────────────
+
+def test_copy_settings_copies_everything_but_secrets(home):
+    alpha = home / "profiles" / "alpha"
+    (home / "config.yaml").write_text(
+        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n"
+        f"        api_key: {FAKE_KEY}\n        voice: Puck\n        delegation_mode: balanced\n"
+        "        settle_ms: 700\n        instructions: Be brief.\n")
+    (home / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    (alpha / "config.yaml").write_text("voice:\n  instructions: You are Alpha.\n")
+    result = core.copy_settings("default", "alpha")
+    assert result["ok"] and result["from_profile"] == "default" and result["to_profile"] == "alpha"
+    assert sorted(result["saved"]) == sorted(core.DEFAULT_SETTINGS)
+    assert result["settings"] == core.settings_view("default")["settings"]
+    written = (alpha / "config.yaml").read_text()
+    assert "You are Alpha." in written and "api_key:" not in written
+    assert FAKE_KEY not in written + str(result) and FAKE_AQ not in written + str(result)
+    assert not (alpha / ".env").exists()
+    assert core.settings_view("alpha")["settings"]["voice"] == "Puck"
+
+
+@pytest.mark.parametrize("source,target,status", [
+    ("default", "default", 400), ("", "alpha", 400), ("default", None, 400), ("current", "alpha", 400),
+    ("nobody", "alpha", 404), ("default", "nobody", 404), ("../x", "alpha", 400),
+])
+def test_copy_settings_refusals(home, source, target, status):
+    with pytest.raises(core.GeminiApiError) as err:
+        core.copy_settings(source, target)
+    assert err.value.status == status
+    assert (home / "profiles" / "alpha" / "config.yaml").read_text() == "{}\n"
+
+
+# ── voices and models ───────────────────────────────────────────────────────────────────────────
+
+def test_curated_voices(monkeypatch):
+    monkeypatch.setattr(core, "_google_request", lambda *a, **k: pytest.fail("no key, no call"))
+    result = core.list_voices()
+    assert result["ok"] and result["source"] == "curated"
+    ids = [voice["id"] for voice in result["voices"]]
+    assert len(ids) == len(set(ids)) == 30
+    assert {"Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr", "Laomedeia"} <= set(ids)
+
+
+def test_google_voices_page_and_cache_per_key(monkeypatch):
+    key, clock, urls = [FAKE_KEY], [1000.0], []
+
+    def fake(url, api_key, body=None):
+        urls.append(url)
+        if "page_token" not in url:
+            return {"voices": [{"id": "aa-extra", "display_name": "Extra", "gender": "female"}, "junk",
+                               {"id": "bad id"}], "next_page_token": "p2"}
+        return {"voices": [{"id": "Kore", "description": "Firm", "language_code": "en-US"}]}
+
+    monkeypatch.setattr(core, "_secret", lambda name: key[0])
+    monkeypatch.setattr(core, "_google_request", fake)
+    monkeypatch.setattr(core.time, "monotonic", lambda: clock[0])
+    result = core.list_voices()
+    assert result == {"ok": True, "source": "google", "voices": [
+        {"id": "Kore", "label": "Kore", "description": "Firm", "language_code": "en-US"},
+        {"id": "aa-extra", "label": "Extra", "gender": "female"}]}
+    assert len(urls) == 2 and urls[0].startswith(core.VOICES_URL + "?type=prebuilt")
+    assert "page_token=p2" in urls[1]
+    clock[0] += 599
+    assert core.list_voices() == result and len(urls) == 2
+    key[0] = FAKE_AQ
+    core.list_voices()
+    assert len(urls) == 4
+    clock[0] += 601
+    core.list_voices()
+    assert len(urls) == 6
+    assert FAKE_KEY not in str(core._voice_cache) and FAKE_AQ not in str(core._voice_cache)
+
+
+@pytest.mark.parametrize("reply", [core.GeminiApiError(403, "nope"), {"voices": []}, ["not", "a", "dict"]])
+def test_voices_fall_back_and_are_not_cached(monkeypatch, reply):
+    def fake(url, key, body=None):
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_google_request", fake)
+    result = core.list_voices()
+    assert result["source"] == "curated" and len(result["voices"]) == 30
+    assert core._voice_cache == {}
+
+
+# ── voice preview ───────────────────────────────────────────────────────────────────────────────
+
+WAV = b"RIFF" + b"\x00" * 40 + b"sound"
+
+
+def _b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _interaction(raw: bytes = WAV, mime: str = "audio/wav") -> dict:
+    """The shape raw REST returns for ``gemini-3.8-flash-tts``."""
+    return {"status": "completed", "object": "interaction", "steps": [
+        {"type": "model_output", "content": [{"type": "audio", "mime_type": mime, "data": _b64(raw)}]}]}
+
+
+def _fake_tts(monkeypatch, reply=None, module=core) -> list:
+    calls = []
+
+    def fake(url, key, body=None):
+        calls.append((url, key, body))
+        if isinstance(reply, Exception):
+            raise reply
+        return _interaction() if reply is None else reply
+
+    monkeypatch.setattr(module, "_google_request", fake)
+    return calls
+
+
+def test_voice_preview_request_and_cache(monkeypatch):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_bot_name", lambda home: "")
+    calls = _fake_tts(monkeypatch)
+    first = core.preview_voice("Kore")
+    assert first == {"ok": True, "voice": "Kore", "mime_type": "audio/wav",
+                     "data_url": f"data:audio/wav;base64,{_b64(WAV)}", "cached": False, "prerecorded": False}
+    assert calls == [(core.API_ROOT + "/v1beta/interactions", FAKE_KEY, {
+        "model": "gemini-3.8-flash-tts",
+        "input": [{"type": "user_input", "content": [{
+            "type": "text", "text": "Hey, this is Kore. Ready whenever you want to talk.",
+            "annotations": [{"type": "speech_metadata", "style": "natural and conversational"}]}]}],
+        "response_format": {"type": "audio"},
+        "generation_config": {"speech_config": [{"voice": "Kore"}]}})]
+    assert core.preview_voice("Kore") == {**first, "cached": True} and len(calls) == 1
+    # Other words are another recording, never the cached default line.
+    assert core.preview_voice("Kore", text="  Testing \n one two ")["cached"] is False
+    assert calls[1][2]["input"][0]["content"][0]["text"] == "Testing one two"
+    core.preview_voice("Kore", text="x" * 5000)
+    assert len(calls[2][2]["input"][0]["content"][0]["text"]) == 300
+    core.preview_voice("voice_abc123")
+    assert calls[3][2]["input"][0]["content"][0]["text"].startswith("Hey, this is how I sound.")
+    monkeypatch.setattr(core, "_secret", lambda name: "")
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.preview_voice("Kore")
+    assert missing.value.status == 412
+
+
+def test_preview_cache_is_per_profile_with_shared_key_and_display_name(home, monkeypatch):
+    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+    monkeypatch.setattr(core, "_bot_name", lambda home: "Demo")
+    calls = _fake_tts(monkeypatch)
+    assert not core.preview_voice("Kore", "default")["cached"]
+    assert not core.preview_voice("Kore", "alpha")["cached"]
+    assert core.preview_voice("Kore", "alpha")["cached"]
+    assert len(calls) == 2
+
+
+def test_voice_preview_cache_drops_the_least_recently_played(monkeypatch):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_bot_name", lambda home: "")
+    calls = _fake_tts(monkeypatch)
+    for index in range(40):
+        core.preview_voice(f"voice{index}")
+    assert core.preview_voice("voice0")["cached"] is True
+    core.preview_voice("voice40")
+    assert len(core._VOICE_PREVIEW_CACHE) == core.PREVIEW_CACHE_MAX == 40
+    assert core.preview_voice("voice0")["cached"] is True and len(calls) == 41
+    assert core.preview_voice("voice1")["cached"] is False and len(calls) == 42
+
+
+@pytest.mark.parametrize("mime,rate", [("audio/pcm", 24000), ("audio/L16;codec=pcm;rate=16000", 16000),
+                                       ("", 24000)])
+def test_voice_preview_wraps_raw_pcm_in_wav(monkeypatch, mime, rate):
+    pcm = b"\x01\x02" * 100
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    _fake_tts(monkeypatch, _interaction(pcm, mime))
+    result = core.preview_voice("Kore")
+    assert result["mime_type"] == "audio/wav"
+    raw = base64.b64decode(result["data_url"].removeprefix("data:audio/wav;base64,"))
+    assert len(raw) == 44 + len(pcm) and raw[44:] == pcm
+    with wave.open(io.BytesIO(raw)) as audio:
+        assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (rate, 1, 2)
+        assert audio.readframes(audio.getnframes()) == pcm
+
+
+@pytest.mark.parametrize("mime", ["audio/mpeg", "audio/ogg"])
+def test_voice_preview_keeps_compressed_audio(monkeypatch, mime):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    _fake_tts(monkeypatch, _interaction(b"ID3compressed", mime))
+    result = core.preview_voice("Kore")
+    assert result["mime_type"] == mime
+    assert result["data_url"] == f"data:{mime};base64,{_b64(b'ID3compressed')}"
+
+
+@pytest.mark.parametrize("reply", [
+    {"output_audio": {"data": _b64(WAV), "mime_type": "audio/wav"}},
+    {"outputs": [{"type": "text", "text": "hi"}, {"type": "audio", "data": _b64(WAV), "mime_type": "audio/wav"}]},
+    {"steps": [{"type": "model_output",
+                "content": [{"inline_data": {"data": _b64(WAV), "mime_type": "audio/wav"}}]}]},
+])
+def test_voice_preview_reads_other_response_shapes(monkeypatch, reply):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    _fake_tts(monkeypatch, reply)
+    assert core.preview_voice("Kore")["data_url"] == f"data:audio/wav;base64,{_b64(WAV)}"
+
+
+@pytest.mark.parametrize("voice,text", [(None, None), ("", None), ("bad voice", None), ("../x", None),
+                                        ("Kore\n", None), ("a" * 200, None), (["Kore"], None), ("Kore", 5)])
+def test_voice_preview_rejects_bad_input(monkeypatch, voice, text):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    calls = _fake_tts(monkeypatch)
+    with pytest.raises(core.GeminiApiError) as err:
+        core.preview_voice(voice, text=text)
+    assert err.value.status == 400 and not calls
+
+
+@pytest.mark.parametrize("reply", [
+    core.GeminiApiError(401, f"bad key {FAKE_KEY}"),
+    {"steps": []},
+    ["not", "a", "dict"],
+    _interaction(mime="audio/x;\"><script>") | {"steps": [{"type": "model_output", "content": [
+        {"type": "audio", "mime_type": "text/html", "data": _b64(b"<p>")}]}]},
+    {"output_audio": {"data": "abc", "mime_type": "audio/wav"}},
+    {"output_audio": {"data": "!!!!", "mime_type": "audio/pcm"}},
+])
+def test_voice_preview_failures_are_clean_and_not_cached(monkeypatch, reply):
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    _fake_tts(monkeypatch, reply)
+    with pytest.raises(core.GeminiApiError) as err:
+        core.preview_voice("Kore")
+    assert err.value.status == 502 and FAKE_KEY not in str(err.value)
+    assert not core._VOICE_PREVIEW_CACHE
+
+
+def test_voice_preview_needs_a_key(monkeypatch):
+    calls = _fake_tts(monkeypatch)
+    with pytest.raises(core.GeminiApiError) as err:
+        core.preview_voice("Kore")
+    assert err.value.status == 412 and not calls
+
+
+def test_voice_preview_route_uses_the_profiles_name_and_key(home, monkeypatch, caplog):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    caplog.set_level("DEBUG")
+    # This bare app binds no scope for its own profile: its key is in the process env, as after startup.
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    (home / "profiles" / "alpha" / ".env").write_text(f"GEMINI_API_KEY={FAKE_AQ}\n")
+    (home / "profiles" / "alpha" / "profile.yaml").write_text("display_name: Alpha\n")
+    api = _load("glive_inline_preview_api", ROOT / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(api.core, "_PREVIEW_ASSETS_DIR", core._PREVIEW_ASSETS_DIR)
+    calls = _fake_tts(monkeypatch, module=api.core)
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+
+    named = client.post("/voice-preview", json={"voice": "Puck", "profile": "alpha"})
+    assert named.status_code == 200 and named.json()["cached"] is False
+    again = client.post("/voice-preview", params={"profile": "alpha"}, json={"voice": "Puck"})
+    assert again.json()["cached"] is True
+    own = client.post("/voice-preview", json={"voice": "Puck"})
+    assert own.json()["cached"] is False
+    assert [(key, body["input"][0]["content"][0]["text"].split(".")[0]) for _, key, body in calls] == [
+        (FAKE_AQ, "Hey, this is Alpha"), (FAKE_KEY, "Hey, this is Puck")]
+    assert client.post("/voice-preview", json={"voice": "bad voice"}).status_code == 400
+    assert client.post("/voice-preview", json={"voice": "Puck", "profile": "nobody"}).status_code == 404
+    replies = named.text + again.text + own.text + caplog.text
+    assert FAKE_KEY not in replies and FAKE_AQ not in replies
+
+
+# ── bundled previews ────────────────────────────────────────────────────────────────────────────
+
+CLIP = b"ID3bundled-sample"
+
+
+def _clip(name: str, raw: bytes = CLIP) -> Path:
+    core._PREVIEW_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    path = core._PREVIEW_ASSETS_DIR / f"{name}.mp3"
+    path.write_bytes(raw)
+    return path
+
+
+def test_all_curated_voices_ship_with_offline_previews(monkeypatch):
+    folder = ROOT / "assets" / "voice-previews"
+    assert _REAL_PREVIEW_ASSETS == folder
+    monkeypatch.setattr(core, "_PREVIEW_ASSETS_DIR", folder)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Bundled playback attempted credential or network access")
+
+    monkeypatch.setattr(core, "resolve_api_key", unexpected)
+    monkeypatch.setattr(core, "_secret", unexpected)
+    monkeypatch.setattr(core.urllib.request, "urlopen", unexpected)
+    names = {name for name, _ in core.CURATED_VOICES}
+    assert len(names) == len(core.CURATED_VOICES) == 30
+    assert {p.name for p in folder.glob("*.mp3")} == {f"{name}.mp3" for name in names}
+    for name in sorted(names):
+        audio = (folder / f"{name}.mp3").read_bytes()
+        assert len(audio) > 2048, name
+        preview = core.preview_voice(name)
+        assert preview["prerecorded"] is True, name
+        assert preview["data_url"] == f"data:audio/mpeg;base64,{_b64(audio)}", name
+
+
+def test_bundled_preview_needs_no_key_and_makes_no_call(monkeypatch):
+    path = _clip("Kore")
+    monkeypatch.setattr(core.urllib.request, "urlopen", lambda *a, **k: pytest.fail("no HTTP"))
+    calls = _fake_tts(monkeypatch)
+    expected = {"ok": True, "voice": "Kore", "mime_type": "audio/mpeg",
+                "data_url": f"data:audio/mpeg;base64,{_b64(CLIP)}", "cached": True, "prerecorded": True}
+    assert core.resolve_api_key() == ("", "")
+    assert core.preview_voice("Kore") == expected
+    with monkeypatch.context() as patch:  # a repeat click comes from memory
+        patch.setattr(Path, "read_bytes", lambda self: pytest.fail("read again"))
+        assert core.preview_voice("Kore", text="   ") == expected
+    path.write_bytes(b"ID3a-new-take")
+    assert core.preview_voice("Kore")["data_url"].endswith(_b64(b"ID3a-new-take"))
+    assert not calls and not core._VOICE_PREVIEW_CACHE
+
+
+def test_custom_voice_or_text_still_uses_live_tts(monkeypatch):
+    _clip("Kore")
+    _clip("Puck", b"")  # an empty file is not a recording
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_bot_name", lambda home: "")
+    calls = _fake_tts(monkeypatch)
+    for voice, text in (("voice_abc123", None), ("Kore", "say this"), ("Puck", None)):
+        result = core.preview_voice(voice, text=text)
+        assert result["prerecorded"] is False and result["mime_type"] == "audio/wav"
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("voice", ["../secret", "..", "a/../../secret", "/etc/passwd", "Kore.mp3",
+                                   "..\\secret", "Kore\x00"])
+def test_preview_path_traversal_is_rejected(monkeypatch, voice):
+    _clip("Kore")
+    (core._PREVIEW_ASSETS_DIR.parent / "secret.mp3").write_bytes(b"ID3outside")
+    calls = _fake_tts(monkeypatch)
+    with pytest.raises(core.GeminiApiError) as err:
+        core.preview_voice(voice)
+    assert err.value.status == 400 and not calls
+
+
+def test_preview_link_out_of_the_assets_folder_is_not_served(monkeypatch):
+    _clip("Kore")
+    outside = core._PREVIEW_ASSETS_DIR.parent / "secret.mp3"
+    outside.write_bytes(b"ID3outside")
+    (core._PREVIEW_ASSETS_DIR / "Puck.mp3").symlink_to(outside)
+    calls = _fake_tts(monkeypatch)
+    with pytest.raises(core.GeminiApiError) as err:
+        core.preview_voice("Puck")
+    assert err.value.status == 412 and not calls
+
+
+# ── profile folders ─────────────────────────────────────────────────────────────────────────────
+
+def _profile_tree(root: Path) -> Path:
+    profiles = root / "profiles"
+    for name, marker in (("alpha", "config.yaml"), ("beta", "profile.yaml"), ("gamma", "SOUL.md"),
+                         ("delta", "profile.yaml"), ("gone", "config.yaml"), ("Bad Name", "config.yaml"),
+                         ("default", "config.yaml"), ("ghost", "notes.txt")):
+        (profiles / name).mkdir(parents=True)
+        (profiles / name / marker).write_text("{}\n")
+    (profiles / "a-file").write_text("")
+    (profiles / ".deleted").mkdir()
+    (profiles / ".deleted" / "gone").write_text("deleted\n")
+    (root / "profile.yaml").write_text('display_name: "  Main desk  "\n')
+    (profiles / "beta" / "profile.yaml").write_text("ui_meta:\n  hermes-bots:\n    title: Night shift\n")
+    (profiles / "delta" / "profile.yaml").write_text("display_name: [unclosed\n")
+    return profiles
+
+
+def test_profile_listing_and_labels(monkeypatch, isolated_home):
+    profiles = _profile_tree(isolated_home)
+    monkeypatch.setitem(sys.modules, "hermes_cli.profiles", None)  # nothing private is needed
+    assert core._profile_names(isolated_home) == ["default", "alpha", "beta", "delta", "gamma"]
+    assert core._profile_label(isolated_home) == "Main desk"
+    assert core._profile_label(profiles / "beta") == "Night shift"
+    assert core._profile_label(profiles / "alpha") == core._profile_label(profiles / "delta") == ""
+    assert core._bot_name(profiles / "beta") == "Night shift"
+    assert core._profile_names(isolated_home / "nowhere") == ["default"]
+
+
+def test_profile_listing_matches_hermes(isolated_home):
+    hermes = pytest.importorskip("hermes_cli.profiles")
+    profiles = _profile_tree(isolated_home)
+    assert core._profile_names(isolated_home) == hermes.list_profile_names()
+    for folder in (isolated_home, *(profiles / name for name in ("alpha", "beta", "delta"))):
+        meta = hermes.read_profile_meta(folder)
+        assert core._profile_label(folder) == (meta.get("display_name") or meta.get("bot_title") or "")
+
+
+# ── new routes ──────────────────────────────────────────────────────────────────────────────────
+
+def test_new_routes(home, monkeypatch, caplog):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    caplog.set_level("DEBUG")
+    api = _load("glive_inline_new_api", ROOT / "dashboard" / "plugin_api.py")
+    used = []
+    monkeypatch.setattr(api.core, "_google_request",
+                        lambda url, key, body=None: used.append(key) or {"voices": [{"id": "Puck"}]})
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    replies = []
+
+    def post(path, **kwargs):
+        replies.append(client.post(path, **kwargs))
+        return replies[-1]
+
+    assert post("/api-key", json={"profile": "alpha", "api_key": FAKE_AQ}).status_code == 404
+    assert not (home / "profiles" / "alpha" / ".env").exists() and not (home / ".env").exists()
+    (home / "profiles" / "alpha" / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    assert client.get("/voices", params={"profile": "alpha"}).json()["source"] == "google"
+    assert client.get("/voices").json()["source"] == "curated"
+    assert client.get("/voices", params={"profile": "nobody"}).status_code == 404
+    monkeypatch.setattr(api.core, "list_live_models", lambda key: used.append(key) or [{"id": "m", "label": "m"}])
+    assert client.get("/models", params={"profile": "alpha"}).json()["ok"] is True
+    assert client.get("/models").json()["ok"] is False
+    routed = used == [FAKE_AQ, FAKE_AQ]
+    assert routed
+
+    assert all(FAKE_AQ not in reply.text for reply in replies) and FAKE_AQ not in caplog.text
+
+    assert client.post("/settings", json={"screen_max_width": 800, "screen_quality": 50}).status_code == 200
+    copied = post("/copy-settings", json={"from_profile": "default", "to_profile": "alpha"})
+    assert copied.status_code == 200 and copied.json()["settings"]["screen_max_width"] == 800
+    assert post("/copy-settings", json={"from_profile": "default"}).status_code == 400
+
+    frames = []
+    monkeypatch.setattr(api.core, "capture_screen_frame", lambda *args: frames.append(args) or {"ok": True})
+    client.get("/screen-frame", params={"profile": "alpha"})
+    client.get("/screen-frame", params={"profile": "alpha", "quality": 90})
+    assert frames == [(None, 800, 50), (None, 800, 90)]
+
+
+# ── profile sync ────────────────────────────────────────────────────────────────────────────────
+
+def test_sync_profiles_copies_real_files(tmp_path):
+    sync = _load("glive_inline_sync", ROOT / "scripts" / "sync_profiles.py")
+    source = tmp_path / "plugins" / sync.PLUGIN_ID
+    for name in ("core.py", "desktop/plugin.js", "tests/test_core.py", "__pycache__/core.pyc",
+                 ".pytest_cache/x", ".env"):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text(name)
+    for name in ("alpha", "doc", "qa-a", "zz-b", "shell", "gone", ".deleted"):
+        (tmp_path / "profiles" / name).mkdir(parents=True)
+        if name != "shell":
+            (tmp_path / "profiles" / name / "config.yaml").write_text("{}\n")
+    (tmp_path / "profiles" / ".deleted" / "gone").write_text("")
+    assert sync.discover(tmp_path) == ["alpha", "doc"]
+
+    # doc already holds a symlink to somewhere else: replaced, and its target left alone.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "keep.txt").write_text("keep")
+    (tmp_path / "profiles" / "doc" / "plugins").mkdir()
+    (tmp_path / "profiles" / "doc" / "plugins" / sync.PLUGIN_ID).symlink_to(elsewhere)
+
+    enabled = []
+    assert sync.sync([], source, enabled.append) == {}
+    assert sync.sync(["alpha"], source, enabled.append) == {}  # running twice replaces cleanly
+    assert enabled == ["alpha", "doc", "alpha"]
+    assert (elsewhere / "keep.txt").read_text() == "keep"
+    for name in ("alpha", "doc"):
+        plugins = tmp_path / "profiles" / name / "plugins"
+        copied = sorted(str(p.relative_to(plugins)) for p in plugins.rglob("*") if p.is_file())
+        assert copied == [f"{sync.PLUGIN_ID}/core.py", f"{sync.PLUGIN_ID}/desktop/plugin.js"]
+        assert not any(p.is_symlink() for p in [plugins, *plugins.rglob("*")])
+        assert sorted(p.name for p in plugins.parent.iterdir()) == ["config.yaml", "plugins"]
+    assert sync.sync(["nobody"], source, enabled.append) == {"nobody": "no such profile"}
+    with pytest.raises(SystemExit):
+        sync.sync([], tmp_path / "profiles" / "alpha" / "plugins" / sync.PLUGIN_ID, enabled.append)
+
+
+def test_sync_profiles_explicit_and_linked_destinations(tmp_path, monkeypatch):
+    sync = _load("glive_inline_sync_explicit", ROOT / "scripts" / "sync_profiles.py")
+    source = tmp_path / "plugins" / sync.PLUGIN_ID
+    source.mkdir(parents=True)
+    (source / "plugin.yaml").write_text("name: fixture")
+    profiles = tmp_path / "profiles"
+    for name in ("qa-one", "zz-two", "gone"):
+        home = profiles / name
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text("{}")
+    (profiles / ".deleted").mkdir()
+    (profiles / ".deleted" / "gone").touch()
+    assert sync.discover(tmp_path) == []
+    calls = []
+    monkeypatch.setattr(sync.shutil, "which", lambda _: "hermes")
+    monkeypatch.setattr(sync.subprocess, "run", lambda args, **kwargs: calls.append((args, kwargs)))
+    assert sync.sync(["qa-one", "zz-two", "gone"], source) == {"gone": "no such profile"}
+    assert [args for args, _ in calls] == [
+        ["hermes", "-p", name, "plugins", "enable", sync.PLUGIN_ID] for name in ("qa-one", "zz-two")]
+    assert all(opts["env"]["HERMES_HOME"] == str(tmp_path) and opts["check"] for _, opts in calls)
+    elsewhere = tmp_path / "outside"
+    elsewhere.mkdir()
+    (profiles / "alias").symlink_to(profiles / "qa-one")
+    home = profiles / "linked"
+    home.mkdir()
+    (home / "config.yaml").touch()
+    (home / "plugins").symlink_to(elsewhere)
+    assert set(sync.sync(["alias", "linked"], source)) == {"alias", "linked"}
+    assert not list(elsewhere.iterdir())
+    assert len(calls) == 2
