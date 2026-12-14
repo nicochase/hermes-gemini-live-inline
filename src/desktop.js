@@ -2,11 +2,13 @@ import {
   Badge,
   Button,
   COMPOSER_AREAS,
+  Codicon,
   Input,
   PALETTE_AREA,
   Popover,
   PopoverContent,
   PopoverTrigger,
+  SegmentedControl,
   Select,
   SelectContent,
   SelectItem,
@@ -18,6 +20,7 @@ import {
   atom,
   haptic,
   host,
+  pluginSettingsHref,
   useComposerSession,
   useValue
 } from '@hermes/plugin-sdk'
@@ -58,7 +61,41 @@ const CSS = `
 }
 .gli-trigger:hover { background: color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 8%, transparent); color: var(--ui-text-primary, #f2f2f2); }
 .gli-trigger[data-live] { color: #34d399; box-shadow: 0 0 0 1.5px #34d399, 0 0 10px color-mix(in srgb, #34d399 45%, transparent); }
-.gli-trigger:focus-visible, .gli-strip button:focus-visible, .gli-stage button:focus-visible, .gli-picker button:focus-visible { outline: 2px solid var(--portal-raw-accent, #0000f2); outline-offset: 2px; }
+.gli-trigger:focus-visible, .gli-trigger-chevron:focus-visible, .gli-quick button:focus-visible, .gli-strip button:focus-visible, .gli-stage button:focus-visible, .gli-picker button:focus-visible { outline: 2px solid var(--portal-raw-accent, #0000f2); outline-offset: 2px; }
+
+.gli-trigger-group {
+  display: inline-flex; flex: 0 0 auto; align-items: center; height: 32px; padding-inline-end: 2px;
+  border-radius: var(--portal-radius-floating, 10px); transition: background-color .15s ease;
+}
+.gli-trigger-group:hover { background: var(--portal-raw-ink-4, color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 8%, transparent)); }
+.gli-trigger-group[data-open] { background: var(--portal-raw-ink-10, color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 8%, transparent)); }
+.gli-trigger-group > .gli-trigger:hover { background: transparent; }
+.gli-trigger-chevron {
+  display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center;
+  width: 20px; height: 32px; margin-inline-start: -5px; padding: 0; border: 0; cursor: pointer;
+  border-radius: var(--portal-radius-floating, 10px); background: transparent; color: var(--ui-text-tertiary, #80808a);
+}
+.gli-trigger-chevron:hover, .gli-trigger-chevron[aria-expanded='true'] { color: var(--ui-text-primary, #f2f2f2); }
+.gli-trigger-group[data-live] > .gli-trigger-chevron { margin-inline-start: 2px; }
+.gli-trigger-chevron > * { transition: transform .15s ease; }
+.gli-trigger-chevron[aria-expanded='true'] > * { transform: rotate(180deg); }
+
+.gli-quick {
+  --popover-surface: var(--ui-bg-elevated, #14142e);
+  z-index: 60; display: flex; flex-direction: column; gap: 8px; width: 300px; max-width: calc(100vw - 16px);
+  max-height: var(--radix-popover-content-available-height); overflow-y: auto;
+  padding: 10px; border-radius: 12px; background: var(--ui-bg-elevated, #14142e); color: var(--ui-text-primary, #f2f2f2);
+  border: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 14%, transparent);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .35); font-size: 0.75rem; line-height: 1.35;
+}
+.gli-quick > * { flex: 0 0 auto; }
+.gli-quick-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.gli-quick-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.gli-quick-row > .gli-quick-select { flex: 1; min-width: 0; }
+.gli-quick-row > .gli-pill { min-width: 34px; }
+.gli-quick-switch { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+.gli-quick-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.gli-quick-foot { padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 10%, transparent); }
 
 .gli-wrap { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-bottom: 6px; }
 .gli-anchor { display: block; width: 100%; height: 0; margin-bottom: -6px; }
@@ -194,7 +231,7 @@ const CSS = `
   50% { border-radius: 47% 53% 48% 52% / 53% 47%; }
   75% { border-radius: 51% 49% 54% 46% / 49% 51%; }
 }
-@media (prefers-reduced-motion: reduce) { .gli-orb::before, .gli-orb::after { animation: none !important; } }
+@media (prefers-reduced-motion: reduce) { .gli-orb::before, .gli-orb::after { animation: none !important; } .gli-trigger-chevron > * { transition: none; } }
 `
 
 const NAME_FALLBACKS = { default: 'Hermes' }
@@ -213,7 +250,9 @@ const $state = atom(IDLE_STATE)
 const $profiles = atom([])
 // The bot the current call was started with. Its key, voice and name hold for the whole call.
 const $callProfile = atom('')
+const $noConnection = atom(null)
 
+let callConnection = null
 let engine = null
 let pluginCtx = null
 // LiveStrip (including split views) and Settings share one preview and one audio pause.
@@ -229,6 +268,10 @@ function fail(error) {
 
 function getFocusedProfile() {
   return host.state.focusedSessionProfile.get() || host.state.profile.get() || 'default'
+}
+
+function getFocusedConnection() {
+  return host.state.focusedSessionOwner?.get()?.connectionId || host.state.connectionId?.get() || null
 }
 
 // An explicit ?profile= wins over the focused chat's profile that ctx.rest would otherwise add.
@@ -268,7 +311,7 @@ function botName(profile, rows) {
   const named = row?.display_name === profile ? '' : row?.display_name
   const title = named || row?.bot_title || NAME_FALLBACKS[profile]
 
-  // Roster titles can carry a role ("Atlas - Ops"); the strip only needs the name.
+  // Roster titles can include a role after the display name.
   if (title) {
     return title.split(/\s+[-–—|]\s+/)[0].trim()
   }
@@ -289,14 +332,14 @@ function getEngine() {
   engine?.dispose()
   let voiceSessionId = ''
   const callProfile = getFocusedProfile()
-  const connection = () => host.state.focusedSessionOwner?.get()?.connectionId || host.state.connectionId?.get()
-  const callConnection = connection()
+  const connection = getFocusedConnection()
+  callConnection = connection
   let lease
   async function openRoute() {
     let route = callProfile
-    if (callConnection) {
+    if (connection) {
       const routes = await host.profileRoutes()
-      route = routes.find(row => row.connectionId === callConnection && row.profile === callProfile)
+      route = routes.find(row => row.connectionId === connection && row.profile === callProfile)
       if (!route) throw new Error('The call profile is unavailable.')
     }
     return { route, release: await host.retainProfile?.(route) }
@@ -310,9 +353,14 @@ function getEngine() {
   $callProfile.set(callProfile)
   void loadProfiles()
   engine = createInlineLiveEngine({
-    getFocusedProfile: () => connection() === callConnection ? getFocusedProfile() : '',
-    rest: (path, opts) => {
-      if (connection() !== callConnection) throw new Error('The call connection is no longer focused.')
+    getFocusedProfile: () => getFocusedConnection() === connection ? getFocusedProfile() : '',
+    rest: async (path, opts) => {
+      if (path === '/session') {
+        const starting = engine
+        await settingsQueue
+        if (starting !== engine || !starting?.getState().active) throw new Error('The call has ended.')
+      }
+      if (getFocusedConnection() !== connection) throw new Error('The call connection is no longer focused.')
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
     rpc,
@@ -406,21 +454,71 @@ const micIcon = muted =>
     muted ? jsx('path', { d: 'M4 4l16 16' }, 'slash') : null
   ])
 
+const QUICK_LABEL = 'Gemini 4 Live quick settings'
+
 function TriggerButton() {
   const active = useValue($state).active
+  const focused = useValue(host.state.focusedSessionProfile)
+  const appProfile = useValue(host.state.profile)
+  const profile = focused || appProfile || 'default'
+  const owner = useValue(host.state.focusedSessionOwner || $noConnection)
+  const windowConnection = useValue(host.state.connectionId || $noConnection)
+  const connection = owner?.connectionId || windowConnection
+  const [open, setOpen] = useState(false)
   const label = active ? 'End Gemini 4 Live' : 'Start Gemini 4 Live voice and vision'
+  const close = () => setOpen(false)
 
-  return jsx(Tip, {
-    label,
-    children: jsx('button', {
-      'aria-label': label,
-      'aria-pressed': active,
-      className: 'gli-trigger',
-      'data-live': active ? '' : undefined,
-      onClick: () => void toggleCall(),
-      type: 'button',
-      children: liveIcon()
-    })
+  return jsxs('span', {
+    className: 'gli-trigger-group',
+    'data-live': active ? '' : undefined,
+    'data-open': open ? '' : undefined,
+    children: [
+      jsx(Tip, {
+        label,
+        children: jsx('button', {
+          'aria-label': label,
+          'aria-pressed': active,
+          className: 'gli-trigger',
+          'data-live': active ? '' : undefined,
+          onClick: () => {
+            close()
+            void toggleCall()
+          },
+          type: 'button',
+          children: liveIcon()
+        })
+      }),
+      jsxs(Popover, {
+        onOpenChange: setOpen,
+        open,
+        children: [
+          jsx(Tip, {
+            disabled: open,
+            label: QUICK_LABEL,
+            children: jsx(PopoverTrigger, {
+              asChild: true,
+              children: jsx('button', {
+                'aria-expanded': open,
+                'aria-label': QUICK_LABEL,
+                className: 'gli-trigger-chevron',
+                type: 'button',
+                children: jsx(Codicon, { name: 'chevron-up', size: '0.75rem' })
+              })
+            })
+          }),
+          jsx(PopoverContent, {
+            align: 'end',
+            'aria-label': QUICK_LABEL,
+            className: 'gli-quick',
+            side: 'top',
+            // No arrow, like the Dictate menu beside it.
+            variant: 'menu',
+            // Keyed, so a focus change to another bot starts over with that bot's settings.
+            children: open ? jsx(QuickSettingsMenu, { close, connection, profile }, JSON.stringify([connection, profile])) : null
+          })
+        ]
+      })
+    ]
   })
 }
 
@@ -685,17 +783,30 @@ function useVoicePreview() {
   return { preview, play, stop }
 }
 
+// One write at a time, so quick clicks reach the profile's config in the order they were made.
+let settingsQueue = Promise.resolve()
+
+function postSettings(profile, patch, connection) {
+  const sent = settingsQueue.then(async () => {
+    if (connection !== getFocusedConnection()) throw new Error('The settings connection is no longer focused.')
+    const result = await pluginCtx.rest(withProfile('/settings', profile), {
+      method: 'POST',
+      body: { profile, ...patch }
+    })
+
+    if (result?.ok === false || Object.keys(patch).some(key => result?.ignored?.includes(key))) {
+      throw new Error(result.error || 'The running backend did not accept the change.')
+    }
+  })
+  settingsQueue = sent.catch(() => {})
+
+  return sent
+}
+
 // Remembers the pick for the bot's next calls; the live switch does not wait for it.
 async function saveVoice(profile, voice) {
   try {
-    const result = await pluginCtx.rest(withProfile('/settings', profile), {
-      method: 'POST',
-      body: { profile, voice }
-    })
-
-    if (result?.ok === false || result?.ignored?.includes('voice')) {
-      throw new Error(result.error || 'The running backend did not accept the voice.')
-    }
+    await postSettings(profile, { voice }, callConnection)
   } catch (error) {
     fail(new Error(`Voice not saved: ${message(error)}`))
   }
@@ -1308,6 +1419,8 @@ function SettingsPage() {
   }
 
   const load = async stale => {
+    await settingsQueue
+    if (stale()) return
     const next = await call('/status')
 
     if (!stale()) {
@@ -1860,6 +1973,241 @@ function SettingsPage() {
           }),
           jsx(Button, { disabled: busy || !status || !dirty, onClick: save, type: 'button', children: `Save for ${label}` })
         ]
+      })
+    ]
+  })
+}
+
+const QUICK_SWITCHES = [
+  ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
+  ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
+  ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
+]
+const QUICK_SEGMENTS = [
+  ['default_video_mode', 'Start with video', VIDEO_OPTIONS.map(([id, label]) => ({ id, label }))],
+  ['delegation_mode', 'Delegation', [{ id: 'engine_first', label: 'Engine-first' }, { id: 'balanced', label: 'Balanced' }]]
+]
+
+// The composer's pre-call settings. Every control saves as it is clicked.
+function QuickSettingsMenu({ close, connection, profile }) {
+  const agentName = botName(profile, useValue($profiles))
+  const [status, setStatus] = useState(null)
+  const [listed, setListed] = useState([])
+  // Clicked values still being saved, shown over the confirmed ones.
+  const [pending, setPending] = useState({})
+  const [note, setNote] = useState('')
+  const player = useVoicePreview()
+  // Bumped on close, so a late reply is dropped.
+  const generation = useRef(0)
+  const latest = useRef({})
+  const form = { ...savedSettings(status), ...pending }
+  const ready = Boolean(status)
+
+  // A rejected save can change the selected voice while its sample is playing.
+  useEffect(() => player.stop, [form.voice])
+
+  useEffect(() => {
+    const started = ++generation.current
+    const current = () => started === generation.current && connection === getFocusedConnection()
+
+    if (!$profiles.get().length) {
+      void loadProfiles()
+    }
+
+    // After any save still in flight, so a quick reopen does not read the old value.
+    void settingsQueue
+      .then(() => current() ? pluginCtx.rest(withProfile('/status', profile)) : null)
+      .then(result => {
+        if (result?.ok === false) {
+          throw new Error(result.error || result.reason || 'Status request failed.')
+        }
+
+        if (current()) {
+          setStatus(result)
+        }
+      })
+      .catch(error => {
+        if (current()) {
+          setNote(`Settings unavailable: ${message(error)}`)
+        }
+      })
+
+    // The curated voices stay if this route fails.
+    void Promise.resolve()
+      .then(() => current() ? pluginCtx.rest(withProfile('/voices', profile)) : null)
+      .then(result => {
+        if (current()) {
+          setListed(result?.voices || [])
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      generation.current += 1
+    }
+  }, [])
+
+  const change = (key, value) => {
+    if (value === form[key]) {
+      return
+    }
+
+    haptic('tap')
+    setNote('')
+    const call = $callProfile.get() === profile && callConnection === connection && $state.get().active ? engine : null
+    const started = generation.current
+    const turn = (latest.current[key] || 0) + 1
+    latest.current[key] = turn
+    setPending(all => ({ ...all, [key]: value }))
+
+    // A newer click on the same control keeps its own value on screen.
+    const settle = () => {
+      if (latest.current[key] === turn) {
+        setPending(({ [key]: _done, ...rest }) => rest)
+      }
+    }
+
+    void postSettings(profile, { [key]: value }, connection).then(
+      () => {
+        if (call && engine === call && call.getState().active) {
+          if (key === 'voice') void Promise.resolve(call.setVoice(value)).catch(fail)
+          if (key === 'proactive_video') void Promise.resolve(call.setProactiveVideo(value)).catch(fail)
+        }
+
+        if (started === generation.current) {
+          setStatus(current => ({ ...current, settings: { ...savedSettings(current), [key]: value } }))
+          settle()
+        }
+      },
+      error => {
+        const text = `${SETTING_LABELS[key]} not saved: ${message(error)}`
+
+        if (started === generation.current) {
+          settle()
+          setNote(text)
+        } else {
+          fail(new Error(text))
+        }
+      }
+    )
+  }
+
+  const pickVoice = voice => {
+    player.stop()
+    change('voice', voice)
+  }
+
+  const previewing = player.preview?.voice === form.voice ? player.preview.status : ''
+  const previewLabel = previewing ? `Stop ${form.voice} preview` : `Preview ${form.voice}`
+
+  const togglePreview = () => {
+    haptic('tap')
+    setNote('')
+
+    if (previewing) {
+      player.stop()
+    } else {
+      void player.play(profile, form.voice, setNote)
+    }
+  }
+
+  const openSettings = () => {
+    haptic('tap')
+    player.stop()
+    close()
+    host.navigate(pluginSettingsHref(PLUGIN_ID))
+  }
+
+  return jsxs('div', {
+    style: { display: 'contents' },
+    children: [
+      jsx('div', { className: 'gli-quick-title', children: `Gemini 4 Live · ${agentName}` }),
+      status && !status.key_found
+        ? jsx('div', { className: 'gli-warning', role: 'alert', children: `No Gemini API key for ${agentName}` })
+        : null,
+      note ? jsx('div', { className: 'gli-error', role: 'alert', children: note }) : null,
+      jsxs('div', {
+        className: 'gli-quick-row',
+        children: [
+          jsx('span', { children: 'Voice' }),
+          jsxs(Select, {
+            disabled: !ready,
+            onValueChange: pickVoice,
+            value: form.voice,
+            children: [
+              jsx(SelectTrigger, { 'aria-label': 'Voice', className: 'gli-quick-select', children: jsx(SelectValue, {}) }),
+              jsx(SelectContent, {
+                className: 'gli-select-content',
+                children: [...voiceOptions(listed, [form.voice])].map(([id, { name, tone }]) =>
+                  jsx(SelectItem, { value: id, children: [name, tone].filter(Boolean).join(' · ') }, id)
+                )
+              })
+            ]
+          }),
+          jsx('button', {
+            'aria-label': previewLabel,
+            className: 'gli-pill',
+            disabled: !ready,
+            onClick: togglePreview,
+            title: previewLabel,
+            type: 'button',
+            children: previewing === 'loading' ? '…' : previewing === 'playing' ? '■' : '▶'
+          })
+        ]
+      }),
+      ...QUICK_SWITCHES.map(([key, label, hint]) =>
+        jsxs(
+          'label',
+          {
+            className: 'gli-quick-switch',
+            children: [
+              jsx(Switch, {
+                'aria-label': label,
+                checked: Boolean(form[key]),
+                disabled: !ready,
+                onCheckedChange: value => change(key, value),
+                size: 'xs'
+              }),
+              jsxs('span', {
+                className: 'gli-quick-text',
+                children: [jsx('span', { children: label }), jsx('span', { className: 'gli-hint', children: hint })]
+              })
+            ]
+          },
+          key
+        )
+      ),
+      ...QUICK_SEGMENTS.map(([key, label, options]) =>
+        jsxs(
+          'div',
+          {
+            'aria-label': label,
+            className: 'gli-quick-row',
+            role: 'group',
+            children: [
+              jsx('span', { children: label }),
+              jsx(SegmentedControl, {
+                disabled: !ready,
+                onChange: value => change(key, value),
+                options,
+                value: form[key]
+              })
+            ]
+          },
+          key
+        )
+      ),
+      jsx('div', {
+        className: 'gli-quick-foot',
+        children: jsxs('button', {
+          className: 'gli-picker-action',
+          onClick: openSettings,
+          type: 'button',
+          children: [
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings' }),
+            jsx('span', { 'aria-hidden': true, children: '›' })
+          ]
+        })
       })
     ]
   })
