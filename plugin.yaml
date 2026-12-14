@@ -43,9 +43,9 @@ config_schema:
     choices: [minimal, low, medium, high]
   silence_duration_ms:
     type: int
-    default: 900
-    label: "Pause before answering (ms)"
-    description: "How long you can pause before the voice takes its turn (400 to 5000)."
+    default: 700
+    label: "End-of-turn pause (ms)"
+    description: "Silence that ends your turn (700 = snappy, 1200 = normal, 1800 = patient). Use Rant Lock for unlimited pauses."
   log_all_turns:
     type: bool
     default: true
@@ -60,7 +60,7 @@ config_schema:
     type: str
     default: ""
     label: "Extra instructions"
-    description: "Added after your Hermes voice instructions on every call."
+    description: "Added on every call. Gemini also receives the profile display name or fallback name, plus up to 1,500 characters of SOUL.md if neither voice.instructions nor voice.gpt_live.instructions is set."
   delegation_mode:
     type: str
     default: engine_first
@@ -79,9 +79,9 @@ config_schema:
     description: "Keep your turn open until you release it."
   settle_ms:
     type: int
-    default: 450
-    label: "Transcript settle time (ms)"
-    description: "Wait for the last words of your transcript before handing work over (150 to 1500)."
+    default: 200
+    label: "Handoff buffer (ms)"
+    description: "Extra wait after you finish speaking to catch trailing words before sending to chat (150 = instant, 200 = quick, 450 = thorough)."
   video_fps:
     type: float
     default: 1.0

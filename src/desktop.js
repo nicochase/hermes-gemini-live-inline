@@ -98,6 +98,10 @@ const CSS = `
 .gli-quick-row > .gli-pill { min-width: 34px; }
 .gli-quick-switch { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .gli-quick-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.gli-quick-timing { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gli-quick-seg { width: 100%; }
+/* Leave room for the menu scrollbar without truncating the timing labels. */
+.gli-quick-seg button { padding-inline: 6px; }
 .gli-quick-foot { padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 10%, transparent); }
 
 .gli-wrap { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-bottom: 6px; }
@@ -1383,8 +1387,8 @@ const SETTING_DEFAULTS = {
   voice: 'Kore',
   thinking_level: 'minimal',
   delegation_mode: 'engine_first',
-  silence_duration_ms: 900,
-  settle_ms: 450,
+  silence_duration_ms: 700,
+  settle_ms: 200,
   default_rant_lock: false,
   log_all_turns: true,
   google_search: false,
@@ -1402,8 +1406,8 @@ const SETTING_LABELS = {
   voice: 'Voice',
   thinking_level: 'Thinking level',
   delegation_mode: 'Delegation style',
-  silence_duration_ms: 'Pause before answering',
-  settle_ms: 'Transcript settle wait',
+  silence_duration_ms: 'End-of-turn pause',
+  settle_ms: 'Handoff buffer',
   default_rant_lock: 'Start calls in Rant Lock',
   log_all_turns: 'Log all voice turns to chat',
   google_search: 'Google Search grounding',
@@ -2009,8 +2013,18 @@ function SettingsPage() {
             value: form.delegation_mode
           }, 'delegation'),
           ...[
-            ['silence_duration_ms', 'Pause before answering (ms)', 100, undefined],
-            ['settle_ms', 'Transcript settle wait (ms)', 50, 'Waits briefly for trailing spoken words before posting to chat']
+            [
+              'silence_duration_ms',
+              'End-of-turn pause (ms)',
+              100,
+              'Silence that ends your turn (700 = snappy, 1200 = normal, 1800 = patient). Use Rant Lock for unlimited pauses.'
+            ],
+            [
+              'settle_ms',
+              'Handoff buffer (ms)',
+              50,
+              'Extra wait after you finish speaking to catch trailing words before sending to chat (150 = instant, 200 = quick, 450 = thorough).'
+            ]
           ].map(([key, text, step, hint]) =>
             jsx(Field, {
               hint,
@@ -2046,7 +2060,11 @@ function SettingsPage() {
           jsxs('label', {
             className: 'gli-stack',
             children: [
-              jsx('span', { className: 'gli-label', children: `Voice instructions for ${label}` }),
+              jsx('span', { className: 'gli-label', children: `Extra voice instructions for ${label}` }),
+              jsx('span', {
+                className: 'gli-hint',
+                children: 'Gemini receives the profile name and these extra instructions. Without custom Hermes voice instructions, it also receives up to 1,500 characters of SOUL.md.'
+              }),
               jsx(Textarea, {
                 maxLength: 4000,
                 onChange: event => set('instructions', event.target.value),
@@ -2142,6 +2160,21 @@ const QUICK_SWITCHES = [
 const QUICK_SEGMENTS = [
   ['default_video_mode', 'Start with video', VIDEO_OPTIONS.map(([id, label]) => ({ id, label }))],
   ['delegation_mode', 'Delegation', [{ id: 'engine_first', label: 'Engine-first' }, { id: 'balanced', label: 'Balanced' }]]
+]
+// [key, label, hint, presets]. A saved value between presets highlights none and shows in the hint.
+const QUICK_TIMING = [
+  [
+    'silence_duration_ms',
+    'End-of-turn pause',
+    'Silence before the bot replies',
+    [{ id: '700', label: 'Snappy 0.7s' }, { id: '1200', label: 'Normal 1.2s' }, { id: '1800', label: 'Patient 1.8s' }]
+  ],
+  [
+    'settle_ms',
+    'Handoff buffer',
+    'Catch last words before chat',
+    [{ id: '150', label: 'Instant' }, { id: '200', label: 'Quick' }, { id: '450', label: 'Thorough' }]
+  ]
 ]
 
 // The composer's pre-call settings. Every control saves as it is clicked.
@@ -2355,6 +2388,36 @@ function QuickSettingsMenu({ close, connection, profile }) {
           key
         )
       ),
+      ...QUICK_TIMING.map(([key, label, hint, options]) => {
+        const value = String(form[key])
+        const custom = ready && !options.some(option => option.id === value)
+
+        return jsxs(
+          'div',
+          {
+            'aria-label': label,
+            className: 'gli-quick-timing',
+            role: 'group',
+            children: [
+              jsxs('span', {
+                className: 'gli-quick-text',
+                children: [
+                  jsx('span', { children: label }),
+                  jsx('span', { className: 'gli-hint', children: custom ? `${hint} · Currently ${value} ms` : hint })
+                ]
+              }),
+              jsx(SegmentedControl, {
+                className: 'gli-quick-seg',
+                disabled: !ready,
+                onChange: next => change(key, Number(next)),
+                options,
+                value
+              })
+            ]
+          },
+          key
+        )
+      }),
       jsx('div', {
         className: 'gli-quick-foot',
         children: jsxs('button', {

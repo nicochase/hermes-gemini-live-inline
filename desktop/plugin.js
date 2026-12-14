@@ -40,18 +40,27 @@ const RECENT_COMPLETION_MS = 60000
 const RECENT_READBACK_MS = 180000
 const CHAT_START_EVENTS = new Set(['message.start', 'tool.start', 'tool_call', 'run.started'])
 const CHAT_DELTA_EVENTS = new Set(['message.delta', 'text.delta'])
+const CHAT_PROGRESS_EVENTS = new Set(['message.interim', 'tool.generating', 'tool.complete', 'session.usage'])
 const CHAT_MESSAGE_COMPLETIONS = new Set(['message.complete', 'message.completed'])
 const CHAT_TURN_COMPLETIONS = new Set(['turn.completed', 'run.completed', 'run.failed'])
+const CHAT_BUSY_TIMEOUT_MS = 90000
 const FAILED_CHAT_STATUS = new Set(['error', 'failed', 'cancelled', 'canceled', 'interrupted', 'unknown', 'rejected'])
 const RAW_NOTIFICATION = /^\s*\[(?:brain alert|notification|system|IMPORTANT:\s*Background process\b[^\]]*|OUT-OF-BAND USER MESSAGE)\]/i
+const BACKGROUND_ORIGIN = /kanban|internal_notification|process_complete|async_delegation|delegation_complete|background_task|cron/i
+const BACKGROUND_TEXT = /\[kanban\]|\bkanban\b|\bt_[0-9a-f]{6,}\b/i
+const BACKGROUND_SIGNAL_TTL_MS = 180000
 // A task result waits this long after the user's last transcribed words before it is read.
 const NOTICE_QUIET_MS = 1200
 const NOTICE_STALE_METER_MS = 20000
+const BACKGROUND_QUIET_MS = 2500
 // Lead before the first chunk of a reply, so a late second chunk does not leave a hole.
 const PLAYBACK_LEAD_S = 0.15
 const STALE_TURN_MS = 8000
+const DEFAULT_SETTLE_MS = 200
 const ACKNOWLEDGEMENT = /^(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?right|sounds good|perfect|nice|yes|yeah|no|nope|sure)\b[\s\S]{0,24}$/i
 const ACKNOWLEDGEMENT_PREFIX = /^\s*(?:(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?right|sounds good|perfect|nice|yes|yeah|no|nope|sure)\b[\s,.!]*)+/i
+const STEERING_PREFIX = /^(?:no\b[\s,.!]+(?!(?:thanks?|thank you|problem|worries)\b)\S|wait\b|actually\b|hold\s+on\b|stop\b|instead\b|change\b|don['’]t\b|also\b|make\s+it\b|use\b)/i
+const MAX_STEERING_WORDS = 20
 const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'that', 'this', 'from', 'about', 'what', 'their', 'there', 'please', 'can', 'you', 'your', 'our', 'his', 'her', 'them', 'they', 'into', 'any', 'all', 'are', 'was', 'were', 'will', 'would', 'should', 'could', 'have', 'has', 'had', 'does', 'did', 'not', 'but', 'also', 'just', 'then', 'than', 'its', 'it', 'user', 'users'])
 const WANTS_ANSWER = /\?|^\s*(?:(?:so|and|but|okay|ok|um|uh|wait|well|like),?\s+)*(?:what|why|how|when|where|who|which|is|are|was|were|do|does|did|can|could|would|will|should|have|has|tell|show|give|send|check|find|make|get|put|go|let(?!['’]s talk)|pull|open|draft|explain|walk|i\s+(?:need|want|['’]d\s+like)|you(?:['’]re|\s+are)\s+not)\b/i
 const INLINE_LIVE_VIDEO_MODES = ['off', 'screen', 'webcam']
@@ -173,6 +182,7 @@ function createInlineLiveEngine(deps) {
   let modelText = ''
   const tasks = new Set()
   const notices = []
+  const backgroundUpdates = []
   let deliverTimer = null
   const idleWaiters = []
 
@@ -226,25 +236,54 @@ function createInlineLiveEngine(deps) {
     deliverNotices()
   }
 
+  function queueBackgroundUpdate(text) {
+    const item = String(text).trim().slice(0, 700)
+    if (!item || backgroundUpdates.includes(item)) return
+    backgroundUpdates.push(item)
+    if (backgroundUpdates.length > 5) backgroundUpdates.shift()
+    deliverNotices()
+  }
+
   // Sends queued results when no model turn is open and the user has not spoken in the last
   // moment; anything else would cut off her current sentence or talk over the user.
   function deliverNotices() {
     clearTimeoutImpl(deliverTimer)
     deliverTimer = null
-    if (disposed || !live || live.stopping || !notices.length) return
+    if (disposed || !live || live.stopping || (!notices.length && !backgroundUpdates.length)) return
     const retry = ms => { deliverTimer = setTimeoutImpl(deliverNotices, Math.max(50, ms)) }
-    if (!live.connection) return retry(500)
+    if (live.connection?.socket.readyState !== 1) return retry(500)
+    const urgent = notices.length > 0
+    if (!urgent && (tasks.size || submitting || turnOpen || live.thinking || pendingRant)) return retry(500)
     const now = nowImpl()
     const quietFor = now - (live.lastInputAt ?? 0)
     // A turn that has sent nothing for a while is treated as over, so a lost turnComplete cannot
     // hold results back for the rest of the call.
-    const busy = turnOpen && now - (live.lastModelAt ?? 0) < STALE_TURN_MS
+    if (turnOpen) {
+      const staleIn = (live.lastModelAt ?? 0) + STALE_TURN_MS - now
+      if (staleIn > 0) return retry(staleIn)
+      turnOpen = false
+      if (quietFor >= NOTICE_QUIET_MS) utteranceEnded = true
+      live.thinking = false
+      refreshPhase(live)
+    }
     const ranting = live.connection.rantLock && (live.connection.activity || pendingRant)
-    const activeMic = state.micLevel > 0.025 && now - (live.lastMeterAt ?? now) < NOTICE_STALE_METER_MS
-    if (busy || ranting || live.playing.size || activeMic) return retry(500)
-    if (quietFor < NOTICE_QUIET_MS) return retry(NOTICE_QUIET_MS - quietFor)
-    if (!clientText(notices[0])) return retry(500)
-    notices.shift()
+    const activeMic = state.micLevel > 0.025 && (!urgent || now - (live.lastMeterAt ?? now) < NOTICE_STALE_METER_MS)
+    if (ranting || live.playing.size || activeMic) return retry(500)
+    const quietMs = urgent ? NOTICE_QUIET_MS : BACKGROUND_QUIET_MS
+    if (quietFor < quietMs) return retry(quietMs - quietFor)
+    if (urgent) {
+      if (!clientText(notices[0])) return retry(500)
+      notices.shift()
+    } else {
+      const count = backgroundUpdates.length
+      const summary = count === 1 ? backgroundUpdates[0] : backgroundUpdates.map((item, i) => `${i + 1}. ${item}`).join('\n')
+      const instruction = count === 1
+        ? '[Background Kanban update — do NOT interrupt or derail the current topic. Give a brief, natural 1 to 2 sentence heads-up on what came back or needs the user\'s decision, and ask if they want to look at it now or keep going]:'
+        : `[Background Kanban updates (${count} items) — consolidate these into one brief, natural 2 to 3 sentence heads-up without derailing the current topic, mention anything needing the user's decision, and ask if they want to look at them now or keep going]:`
+      if (!clientText(`${instruction}\n${summary}`)) return retry(500)
+      rememberWords(live.recentReadbacks, summary, RECENT_READBACK_MS)
+      backgroundUpdates.length = 0
+    }
     live.lastModelAt = now
     spoken = modelText = ''
     openTurn()
@@ -266,7 +305,10 @@ function createInlineLiveEngine(deps) {
     updateTask(task, status)
     if (!quiet) taskResult(text)
     if (live) drainDeferredLogs(live)
-    if (!tasks.size) for (const resolve of idleWaiters.splice(0)) resolve()
+    if (!tasks.size) {
+      deliverNotices()
+      for (const resolve of idleWaiters.splice(0)) resolve()
+    }
   }
 
   // True while another task on this chat still waits for a later turn, so it will report instead.
@@ -296,7 +338,7 @@ function createInlineLiveEngine(deps) {
   function nonReply(event, text) {
     const payload = event.payload ?? {}
     const role = payload.message?.role ?? payload.role ?? event.role
-    const displays = [payload.message?.display_kind, payload.display_kind, event.display_kind]
+    const displays = [payload.message?.display_kind, payload.display_kind, event.message?.display_kind, event.display_kind]
     if (displays.includes('hidden') || (role && role !== 'assistant') || RAW_NOTIFICATION.test(text)) return true
     // A notification may start a real assistant turn. Its origin is not the reply's visibility.
     if (role === 'assistant' || payload.persisted_turn?.final_assistant_row_id != null ||
@@ -305,6 +347,26 @@ function createInlineLiveEngine(deps) {
       return !(payload.status === 'complete' && typeof payload.text === 'string' && payload.text.trim())
     }
     return payload.source === 'system' && !payload.text
+  }
+
+  function hasBackgroundOrigin(event) {
+    return [event, event.payload].some(metadata => metadata && [
+      metadata.source, metadata.trigger, metadata.kind, metadata.origin, metadata.display_kind, metadata.message?.display_kind,
+    ].some(value => typeof value === 'string' && BACKGROUND_ORIGIN.test(value)))
+  }
+
+  function isBackgroundStatusUpdate(payload) {
+    if (!payload || typeof payload !== 'object') return false
+    const kind = typeof payload.kind === 'string' ? payload.kind : ''
+    const text = typeof payload.text === 'string' ? payload.text : ''
+    if (kind === 'process' && (BACKGROUND_TEXT.test(text) || /completed|finished|failed|needs?\s+(?:you|review|approval|decision)|delegat/i.test(text))) {
+      return true
+    }
+    return BACKGROUND_ORIGIN.test(kind) || BACKGROUND_TEXT.test(text)
+  }
+
+  function isBackgroundUpdate(event, text) {
+    return hasBackgroundOrigin(event) || BACKGROUND_TEXT.test(text)
   }
 
   function completionText(payload, partial = '') {
@@ -326,7 +388,7 @@ function createInlineLiveEngine(deps) {
     return Boolean(left.text && left.text === right.text)
   }
 
-  function speakCompletion(run, event, text) {
+  function speakCompletion(run, event, text, { voice = false, pending = [], backgroundSignal = false } = {}) {
     if (!run || live !== run || run.stopping || !text.trim() || failedCompletion(event) || nonReply(event, text)) return
     const { turn, text: normalized } = completionKey(event, text)
     const recent = run.recentCompletions
@@ -337,9 +399,16 @@ function createInlineLiveEngine(deps) {
     const keys = [`text:${normalized}`]
     if (turn != null && turn !== '') keys.push(`turn:${turn}`)
     const prior = keys.find(key => recent.has(key))
+    const background = !prior && !voice && (backgroundSignal || isBackgroundUpdate(event, text))
+    if (background && pending.length) {
+      // Admission or persisted-row verification can still claim this as a voice answer.
+      void Promise.allSettled(pending).then(() => speakCompletion(run, event, text, { backgroundSignal }))
+      return
+    }
     for (const key of keys) if (!recent.has(key)) recent.set(key, prior ? recent.get(prior) : now)
     if (prior) return
-    taskResult(text)
+    if (background) queueBackgroundUpdate(text)
+    else taskResult(text)
   }
 
   function matchesSession(task, event) {
@@ -375,15 +444,14 @@ function createInlineLiveEngine(deps) {
     }
     const failed = failedCompletion(event)
     const run = task.generation
-    // Buffered events for a fresh draft can predate its session binding.
-    if (task.boundDraft && matchesCallSession(run, event)) speakCompletion(run, event, text)
+    // Claimed voice answers retain task-result priority regardless of their subject.
+    if (matchesCallSession(run, event)) speakCompletion(run, event, text, { voice: true })
     const quiet = !failed || live !== run || reportsLater(task, interrupted)
     finishTask(task, failed ? 'error' : 'done', 'Hermes stopped before finishing.', quiet)
   }
 
   function bindComposerSession(task, sessionId, storedSessionId) {
     task.awaitingNewSession = false
-    task.boundDraft = true
     task.sessionId = sessionId
     task.storedSessionId = storedSessionId || task.storedSessionId
     if (task.generation) {
@@ -459,8 +527,13 @@ function createInlineLiveEngine(deps) {
       const primaryId = deps.getPrimarySessionId?.()
       if (primaryId && primaryId !== sessionId && primaryId !== storedId) return
     } else if (!matchesSession(task, event)) return
+    const completes = CHAT_MESSAGE_COMPLETIONS.has(event.type) || CHAT_TURN_COMPLETIONS.has(event.type)
     if (!task.accepted) {
-      if (task.events.length < 128 || event.type !== 'message.delta') task.events.push(event)
+      if (task.events.length < 128 || event.type !== 'message.delta') {
+        const buffered = { event }
+        task.events.push(buffered)
+        if (completes) return submitting?.then(() => buffered.verification)
+      }
       return
     }
     if (event.type === 'session.info') {
@@ -477,16 +550,18 @@ function createInlineLiveEngine(deps) {
     }
     const admission = eventAdmission(event)
     if (task.admission && admission && task.admission !== admission) return
-    if (task.userRowId != null) {
-      const ids = eventUserRows(event)
-      if (ids.length && !ids.includes(task.userRowId)) return
-    }
-    if (task.composerText && !task.admission && eventUserRows(event).length) task.verifyComposerTurn = true
+    const ids = eventUserRows(event)
+    const sameUserRow = task.userRowId != null && ids.includes(task.userRowId)
+    if (task.userRowId != null && ids.length && !sameUserRow) return
+    if (task.composerText && !task.admission && ids.length) task.verifyComposerTurn = true
+    const sameAdmission = task.admission && task.admission === admission
+    if (completes && !sameAdmission && !sameUserRow && !task.awaitingNewSession && !task.verifyComposerTurn &&
+      hasBackgroundOrigin(event)) return
     if (task.awaitingNewSession || task.verifyComposerTurn) {
-      if (!task.admission || !admission || task.admission !== admission) {
+      if (!sameAdmission) {
         if (!task.awaitingNewSession && ['message.start', 'message.delta', 'text.delta'].includes(event.type)) {
           readTaskEvent(task, event)
-        } else if (CHAT_MESSAGE_COMPLETIONS.has(event.type) || CHAT_TURN_COMPLETIONS.has(event.type)) {
+        } else if (completes) {
           const partial = task.partial
           task.partial = ''
           return confirmComposerTurn(task, event, partial)
@@ -503,49 +578,90 @@ function createInlineLiveEngine(deps) {
     return matchesSession({ sessionId: run.pinnedSessionId || run.createdSessionId, storedSessionId: run.storedSessionId }, event)
   }
 
+  function clearChatBusy(run) {
+    run.chatBusy = false
+    run.chatAdmission = null
+    run.chatSessionId = null
+    run.externalPartial = ''
+    run.activeTurnIsBackground = false
+    run.turnCompletedByMessage = false
+    drainDeferredLogs(run)
+  }
+
   const unsubscribe = onEvent?.('*', function onChatEvent(event) {
     if (event?.replayed) return
     const type = event?.type
     const startsChat = CHAT_START_EVENTS.has(type)
     const delta = CHAT_DELTA_EVENTS.has(type)
+    const progress = CHAT_PROGRESS_EVENTS.has(type)
     const endsMessage = CHAT_MESSAGE_COMPLETIONS.has(type)
     const endsTurn = CHAT_TURN_COMPLETIONS.has(type)
-    if (!startsChat && !delta && !endsMessage && !endsTurn && type !== 'session.info') return
+    if (!startsChat && !delta && !progress && !endsMessage && !endsTurn && type !== 'session.info' && type !== 'status.update') return
 
     const run = !live?.stopping && matchesCallSession(live, event) ? live : null
     const payload = event.payload ?? {}
+    if (type === 'status.update') {
+      if (run && isBackgroundStatusUpdate(payload)) {
+        run.pendingBackgroundTurns = Math.min(5, (run.pendingBackgroundTurns ?? 0) + 1)
+        run.backgroundSignalAt = nowImpl()
+      }
+      return
+    }
     const admission = eventAdmission(event)
     const belongsToActiveChat = run && !(run.chatAdmission && admission && run.chatAdmission !== admission)
-    if (run && type === 'session.info' && payload.running === true) run.chatBusy = true
+    if (run) run.lastChatEventAt = nowImpl()
+    if (progress) return
+    const runningSnapshot = type === 'session.info' && payload.running === true
+    if (run && runningSnapshot) run.chatBusy = true
+    if (run && (startsChat || runningSnapshot) && event.session_id && event.session_id !== run.storedSessionId) {
+      run.chatSessionId = event.session_id
+    }
     if (run && startsChat) {
-      if (!run.chatBusy || type === 'run.started') {
+      const wasBusy = Boolean(run.chatBusy) && !run.turnCompletedByMessage
+      run.turnCompletedByMessage = false
+      if (!wasBusy || type === 'run.started') {
         run.chatAdmission = admission
       } else if (belongsToActiveChat) {
         run.chatAdmission ||= admission
       }
       run.chatBusy = true
-      if (type === 'message.start' || type === 'run.started') run.externalPartial = ''
+      if (type === 'message.start' || type === 'run.started') {
+        run.externalPartial = ''
+        if (!wasBusy || type === 'run.started') {
+          const freshSignal = (run.pendingBackgroundTurns ?? 0) > 0 && (nowImpl() - (run.backgroundSignalAt ?? 0)) <= BACKGROUND_SIGNAL_TTL_MS
+          if (freshSignal && !tasks.size && !submitting) {
+            run.activeTurnIsBackground = true
+            run.pendingBackgroundTurns -= 1
+          } else {
+            run.activeTurnIsBackground = false
+          }
+        }
+      }
     }
     const text = completionText(payload, belongsToActiveChat ? run.externalPartial : '')
     const suppressed = nonReply(event, text) || (payload.partial && !failedCompletion(event))
     if (belongsToActiveChat && delta && !suppressed) {
       run.externalPartial = (run.externalPartial + (payload.text ?? payload.delta ?? '')).slice(0, INLINE_LIVE_RESULT_LIMIT)
     }
-    if (belongsToActiveChat && endsMessage) run.externalPartial = ''
-    if (belongsToActiveChat && endsTurn) {
-      run.chatBusy = false
-      run.chatAdmission = null
+    const backgroundSignal = Boolean(belongsToActiveChat && run?.activeTurnIsBackground)
+    if (belongsToActiveChat && endsMessage) {
       run.externalPartial = ''
-      drainDeferredLogs(run)
+      run.activeTurnIsBackground = false
+      run.turnCompletedByMessage = true
     }
+    if (belongsToActiveChat && endsTurn) clearChatBusy(run)
 
     // The gateway can send message.complete as its sole final event. Admission and
     // persisted rows decide which task finished, never which pinned reply is audible.
     if (suppressed) return
-    if (endsMessage || endsTurn) speakCompletion(run, event, text)
+    const pending = []
     if (!startsChat || type === 'message.start') {
-      for (const task of tasks) receiveTaskEvent(task, event)
+      for (const task of tasks) {
+        const verification = receiveTaskEvent(task, event)
+        if (verification) pending.push(verification)
+      }
     }
+    if (endsMessage || endsTurn) speakCompletion(run, event, text, { pending, backgroundSignal })
   })
 
   function createChat(run) {
@@ -616,14 +732,14 @@ function createInlineLiveEngine(deps) {
     // Server transcription can continue while the gateway acknowledges. Keep the new suffix.
     if (!generation || live === generation) {
       if (state.rantBuffer.startsWith(transcript)) setBuffer(state.rantBuffer.slice(transcript.length))
-      submittedUtterance = turn
+      submittedUtterance = Math.max(submittedUtterance, turn)
     }
     if (generation) rememberWords(generation.recentSubmits, text, RECENT_TURN_MS, { utterance: turn, brief: contentWords(brief) })
     task.admission = admission
     task.accepted = true
-    for (const event of task.events) {
+    for (const buffered of task.events) {
       if (!tasks.has(task)) break
-      receiveTaskEvent(task, event)
+      buffered.verification = receiveTaskEvent(task, buffered.event)
     }
     task.events = []
   }
@@ -639,7 +755,7 @@ function createInlineLiveEngine(deps) {
     // The model re-calling ask_hermes with its own paraphrase after this utterance was already
     // sent verbatim would make Hermes do the same work twice.
     if (fromTool && !transcript.trim() && generation && repeatsEarlierAsk(generation, brief)) return
-    const existingSession = callSession(generation)
+    const existingSession = snapshot?.sessionId || callSession(generation)
     const storedId = generation?.storedSessionId
     const sessionTasks = Array.from(tasks).filter(other =>
       (existingSession && other.sessionId === existingSession) || (storedId && other.storedSessionId === storedId) ||
@@ -796,24 +912,33 @@ function createInlineLiveEngine(deps) {
     return rant.promise
   }
 
-  async function controlTask(name, args) {
+  function busyCallSession(run) {
+    const id = run?.chatSessionId || run?.pinnedSessionId || run?.createdSessionId
+    return id && (run.chatBusy || deps.isSessionBusy?.(id)) ? id : null
+  }
+
+  async function controlTask(name, args, snapshot) {
     const run = live
-    const turn = utterance
+    const turn = snapshot?.utterance ?? utterance
     const prefix = run?.submittingTranscript
     const steeringTranscript = prefix && state.rantBuffer.startsWith(prefix)
       ? state.rantBuffer.slice(prefix.length) : state.rantBuffer
     await submitting
+    if (disposed || live !== run || run?.stopping) return
+    const activeSession = snapshot ? callSession(run) : null
     const task = args.delegation_id
       ? Array.from(tasks).find(entry => entry.id === args.delegation_id)
-      : Array.from(tasks).at(-1)
-    if (disposed || live !== run || run?.stopping) return
-    if (task?.accepted && !task.sessionId) {
+      : Array.from(tasks).findLast(entry => !snapshot || entry.generation === run || (activeSession && entry.sessionId === activeSession))
+    if (!snapshot && task?.accepted && !task.sessionId) {
       taskResult('The new chat is still opening. Try again once the request appears.')
       return
     }
-    if (!task?.accepted) {
+    const sessionId = (task?.accepted && task.sessionId) || (!args.delegation_id && busyCallSession(run))
+    if (!sessionId) {
       // The earlier task already finished, so a correction is a new request, not a lost one.
-      if (name === 'steer_hermes' && typeof args.message === 'string' && args.message.trim()) {
+      if (snapshot) {
+        await beginSubmit({}, { generation: run, snapshot })
+      } else if (name === 'steer_hermes' && typeof args.message === 'string' && args.message.trim()) {
         await beginSubmit({ request: args.message, visual_context: args.visual_context }, { generation: live }, true)
       } else if (name !== 'steer_hermes') {
         taskResult('Nothing is running in Hermes right now.')
@@ -824,21 +949,29 @@ function createInlineLiveEngine(deps) {
       if (name === 'steer_hermes') {
         if (typeof args.message !== 'string' || !args.message.trim()) return
         const text = buildVerbatimPrompt('', args.message, cleanVisualContext(args.visual_context, state.videoMode))
-        const response = await rpc('session.steer', { session_id: task.sessionId, text }, 15000)
-        if (!response || response.ok === false || response.status === 'rejected' || response.error) throw new Error('Steer rejected')
-        task.steered = true
-        if (live === run && state.rantBuffer.startsWith(steeringTranscript)) {
-          setBuffer(state.rantBuffer.slice(steeringTranscript.length))
-          submittedUtterance = turn
+        const response = await rpc('session.steer', { session_id: sessionId, text }, 15000)
+        if (snapshot && response?.status === 'rejected') {
+          // Keep the correction in the original chat even if focus changed during the RPC.
+          await beginSubmit({}, { generation: run, snapshot: { ...snapshot, sessionId } })
+          return
         }
+        if (!response || response.ok === false || response.status === 'rejected' || response.error) throw new Error('Steer rejected')
+        if (task?.accepted) task.steered = true
       } else {
-        const response = await rpc('session.interrupt', { session_id: task.sessionId }, 10000)
-        if (response?.error) throw new Error('Interrupt rejected')
-        finishTask(task, 'error', response?.interrupted === false
+        const response = await rpc('session.interrupt', { session_id: sessionId }, 10000)
+        if (!response || response.ok === false || response.error) throw new Error('Interrupt rejected')
+        const result = response.interrupted === false
           ? 'The Hermes task was no longer running.'
-          : 'The Hermes task was stopped.')
+          : 'The Hermes task was stopped.'
+        if (task) finishTask(task, 'error', result)
+        else if (live === run) taskResult(result)
+      }
+      if (live === run && (snapshot || state.rantBuffer.startsWith(steeringTranscript))) {
+        if (!snapshot) setBuffer(state.rantBuffer.slice(steeringTranscript.length))
+        submittedUtterance = Math.max(submittedUtterance, turn)
       }
     } catch {
+      if (snapshot && live === run && !run.stopping) setBuffer(snapshot.text + state.rantBuffer)
       const action = name === 'steer_hermes' ? 'steer' : 'stop'
       taskResult(`Hermes could not ${action} that task.`)
       report(`Could not ${action} the Hermes task.`)
@@ -1031,8 +1164,10 @@ function createInlineLiveEngine(deps) {
         const lateInput = turnOpen && asked && !readback && !content.interrupted
         const newUtterance = utteranceEnded && !lateInput && !run.finishInputSettle && input.trim()
         if (newUtterance) {
+          recoverInterruptedTurn(run)
           utterance += 1
           utteranceEnded = asked = replyNudged = promiseNudged = turnHandled = false
+          if (run.delegationMode === 'engine_first') turnInterrupted = false
           spoken = modelText = ''
         }
         const caption = newUtterance || !state.userTranscript ? input.trimStart() : state.userTranscript + input
@@ -1042,11 +1177,19 @@ function createInlineLiveEngine(deps) {
       if (content.interrupted) {
         flushAudio(run)
         run.thinking = false
+        // An interruption can carry the last ASR chunk of the cancelled turn.
+        // Recover those words even if Gemini never sends a turnComplete.
+        if (run.delegationMode === 'engine_first' && !asked && state.rantBuffer.trim() &&
+          run.interruptedTurnTimer == null) {
+          const settleMs = run.runtime?.settleMs ?? DEFAULT_SETTLE_MS
+          run.interruptedTurnTimer = setTimeoutImpl(() => recoverInterruptedTurn(run), settleMs)
+        }
         // The server has cancelled the generation, so the turn is over for queued results.
         readback = turnOpen = false
         turnInterrupted = true
         utteranceEnded = true
-        asked = replyNudged = promiseNudged = false
+        // Keep an outstanding tool's claim until new speech starts, including during ASR settle.
+        replyNudged = promiseNudged = false
         spoken = modelText = ''
         if (state.modelTranscript) publish({ modelTranscript: '' })
       } else {
@@ -1084,6 +1227,7 @@ function createInlineLiveEngine(deps) {
       }
     }
     refreshPhase(run)
+    if (content?.interrupted) deliverNotices()
     if (frame.goAway) void connect(run)
   }
 
@@ -1110,10 +1254,37 @@ function createInlineLiveEngine(deps) {
     return true
   }
 
+  function delegateEngineTurn(run) {
+    if (asked || pendingRant || submittedUtterance === utterance) return false
+    const inFlight = run.submittingTranscript
+    const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
+    const heard = text.trim()
+    const words = wordCount(heard)
+    const steer = words <= MAX_STEERING_WORDS && STEERING_PREFIX.test(heard) &&
+      (submitting || tasks.size || busyCallSession(run))
+    if (!steer && ((words < 3 && !isExplicitQuestion(heard)) || isAcknowledgement(heard))) return false
+
+    // Reserve the words before any async work so the next turn can only capture fresh speech.
+    asked = true
+    setBuffer(state.rantBuffer.slice(0, state.rantBuffer.length - text.length))
+    const snapshot = { text, utterance }
+    if (steer) void controlTask('steer_hermes', { message: text }, snapshot)
+    else void beginSubmit({}, { generation: run, snapshot })
+    return true
+  }
+
+  function recoverInterruptedTurn(run) {
+    if (run.interruptedTurnTimer == null) return false
+    clearTimeoutImpl(run.interruptedTurnTimer)
+    run.interruptedTurnTimer = null
+    return delegateEngineTurn(run)
+  }
+
   // Runs once per model turn. True when it sent a reply reminder and the frame is finished.
   function endTurn(run) {
     turnOpen = false
     utteranceEnded = true
+    const recovered = recoverInterruptedTurn(run)
     if (turnHandled) {
       deliverNotices()
       return false
@@ -1128,20 +1299,11 @@ function createInlineLiveEngine(deps) {
       run.lastPlaybackWords = contentWords(said)
     }
     const engineFirst = run.delegationMode === 'engine_first'
-    const eligible = (wordCount(heard) >= 3 || (engineFirst && isExplicitQuestion(heard))) && !isAcknowledgement(heard)
-    if (engineFirst && eligible && !interrupted && !asked && !pendingRant && submittedUtterance !== utterance) {
-      const inFlight = run.submittingTranscript
-      const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
-      if (text.trim()) {
-        asked = true
-        // Reserve these words before the async submit lock. Back to back turns can
-        // otherwise capture the same prefix before the first admission resolves.
-        setBuffer(state.rantBuffer.slice(0, state.rantBuffer.length - text.length))
-        void beginSubmit({}, { generation: run, snapshot: { text, utterance } })
-        deliverNotices()
-        return false
-      }
+    if (recovered || (engineFirst && !interrupted && delegateEngineTurn(run))) {
+      deliverNotices()
+      return false
     }
+    const eligible = (wordCount(heard) >= 3 || (engineFirst && isExplicitQuestion(heard))) && !isAcknowledgement(heard)
     const waiting = !interrupted && !asked && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
       eligible
     if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
@@ -1308,7 +1470,7 @@ function createInlineLiveEngine(deps) {
             logAllTurns: result.log_all_turns !== false,
             defaultVideoMode: INLINE_LIVE_VIDEO_MODES.includes(result.default_video_mode) ? result.default_video_mode : 'off',
             runtime: {
-              settleMs: clampInlineSetting(result.settle_ms, 150, 1500, 450),
+              settleMs: clampInlineSetting(result.settle_ms, 150, 1500, DEFAULT_SETTLE_MS),
               videoFps: clampInlineSetting(result.video_fps, 0.5, 2, INLINE_LIVE_DEFAULT_VIDEO_FPS),
               screenMaxWidth: Math.round(clampInlineSetting(result.screen_max_width, 640, 1920, 1280)),
               screenQuality: Math.round(clampInlineSetting(result.screen_quality, 40, 95, 82)),
@@ -1690,7 +1852,10 @@ function createInlineLiveEngine(deps) {
     })
     const startedAt = nowImpl()
     run.clock = setIntervalImpl(() => {
-      if (live === run) publish({ elapsedSec: Math.floor((nowImpl() - startedAt) / 1000) })
+      if (live !== run) return
+      const now = nowImpl()
+      if (run.chatBusy && !tasks.size && now - run.lastChatEventAt >= CHAT_BUSY_TIMEOUT_MS) clearChatBusy(run)
+      publish({ elapsedSec: Math.floor((now - startedAt) / 1000) })
     }, 1000)
     const mic = openMicrophone(run).catch(async () => {
       if (live !== run) return
@@ -1730,7 +1895,9 @@ function createInlineLiveEngine(deps) {
     run.finishInputSettle?.()
     clearTimeoutImpl(deliverTimer)
     deliverTimer = null
+    clearTimeoutImpl(run.interruptedTurnTimer)
     notices.length = 0
+    backgroundUpdates.length = 0
     if (pendingRant) {
       clearTimeoutImpl(pendingRant.timer)
       pendingRant.resolve()
@@ -1783,6 +1950,7 @@ function createInlineLiveEngine(deps) {
     for (const task of tasks) finishTask(task, 'error', '', true)
     for (const resolve of idleWaiters.splice(0)) resolve()
     notices.length = 0
+    backgroundUpdates.length = 0
     clearTimeoutImpl(deliverTimer)
     deliverTimer = null
     void stop()
@@ -1867,6 +2035,10 @@ const CSS = `
 .gli-quick-row > .gli-pill { min-width: 34px; }
 .gli-quick-switch { display: flex; align-items: center; gap: 10px; cursor: pointer; }
 .gli-quick-text { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.gli-quick-timing { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gli-quick-seg { width: 100%; }
+/* Leave room for the menu scrollbar without truncating the timing labels. */
+.gli-quick-seg button { padding-inline: 6px; }
 .gli-quick-foot { padding-top: 6px; border-top: 1px solid color-mix(in srgb, var(--ui-text-primary, #f2f2f2) 10%, transparent); }
 
 .gli-wrap { display: flex; flex-direction: column; gap: 6px; width: 100%; margin-bottom: 6px; }
@@ -3152,8 +3324,8 @@ const SETTING_DEFAULTS = {
   voice: 'Kore',
   thinking_level: 'minimal',
   delegation_mode: 'engine_first',
-  silence_duration_ms: 900,
-  settle_ms: 450,
+  silence_duration_ms: 700,
+  settle_ms: 200,
   default_rant_lock: false,
   log_all_turns: true,
   google_search: false,
@@ -3171,8 +3343,8 @@ const SETTING_LABELS = {
   voice: 'Voice',
   thinking_level: 'Thinking level',
   delegation_mode: 'Delegation style',
-  silence_duration_ms: 'Pause before answering',
-  settle_ms: 'Transcript settle wait',
+  silence_duration_ms: 'End-of-turn pause',
+  settle_ms: 'Handoff buffer',
   default_rant_lock: 'Start calls in Rant Lock',
   log_all_turns: 'Log all voice turns to chat',
   google_search: 'Google Search grounding',
@@ -3778,8 +3950,18 @@ function SettingsPage() {
             value: form.delegation_mode
           }, 'delegation'),
           ...[
-            ['silence_duration_ms', 'Pause before answering (ms)', 100, undefined],
-            ['settle_ms', 'Transcript settle wait (ms)', 50, 'Waits briefly for trailing spoken words before posting to chat']
+            [
+              'silence_duration_ms',
+              'End-of-turn pause (ms)',
+              100,
+              'Silence that ends your turn (700 = snappy, 1200 = normal, 1800 = patient). Use Rant Lock for unlimited pauses.'
+            ],
+            [
+              'settle_ms',
+              'Handoff buffer (ms)',
+              50,
+              'Extra wait after you finish speaking to catch trailing words before sending to chat (150 = instant, 200 = quick, 450 = thorough).'
+            ]
           ].map(([key, text, step, hint]) =>
             jsx(Field, {
               hint,
@@ -3815,7 +3997,11 @@ function SettingsPage() {
           jsxs('label', {
             className: 'gli-stack',
             children: [
-              jsx('span', { className: 'gli-label', children: `Voice instructions for ${label}` }),
+              jsx('span', { className: 'gli-label', children: `Extra voice instructions for ${label}` }),
+              jsx('span', {
+                className: 'gli-hint',
+                children: 'Gemini receives the profile name and these extra instructions. Without custom Hermes voice instructions, it also receives up to 1,500 characters of SOUL.md.'
+              }),
               jsx(Textarea, {
                 maxLength: 4000,
                 onChange: event => set('instructions', event.target.value),
@@ -3911,6 +4097,21 @@ const QUICK_SWITCHES = [
 const QUICK_SEGMENTS = [
   ['default_video_mode', 'Start with video', VIDEO_OPTIONS.map(([id, label]) => ({ id, label }))],
   ['delegation_mode', 'Delegation', [{ id: 'engine_first', label: 'Engine-first' }, { id: 'balanced', label: 'Balanced' }]]
+]
+// [key, label, hint, presets]. A saved value between presets highlights none and shows in the hint.
+const QUICK_TIMING = [
+  [
+    'silence_duration_ms',
+    'End-of-turn pause',
+    'Silence before the bot replies',
+    [{ id: '700', label: 'Snappy 0.7s' }, { id: '1200', label: 'Normal 1.2s' }, { id: '1800', label: 'Patient 1.8s' }]
+  ],
+  [
+    'settle_ms',
+    'Handoff buffer',
+    'Catch last words before chat',
+    [{ id: '150', label: 'Instant' }, { id: '200', label: 'Quick' }, { id: '450', label: 'Thorough' }]
+  ]
 ]
 
 // The composer's pre-call settings. Every control saves as it is clicked.
@@ -4124,6 +4325,36 @@ function QuickSettingsMenu({ close, connection, profile }) {
           key
         )
       ),
+      ...QUICK_TIMING.map(([key, label, hint, options]) => {
+        const value = String(form[key])
+        const custom = ready && !options.some(option => option.id === value)
+
+        return jsxs(
+          'div',
+          {
+            'aria-label': label,
+            className: 'gli-quick-timing',
+            role: 'group',
+            children: [
+              jsxs('span', {
+                className: 'gli-quick-text',
+                children: [
+                  jsx('span', { children: label }),
+                  jsx('span', { className: 'gli-hint', children: custom ? `${hint} · Currently ${value} ms` : hint })
+                ]
+              }),
+              jsx(SegmentedControl, {
+                className: 'gli-quick-seg',
+                disabled: !ready,
+                onChange: next => change(key, Number(next)),
+                options,
+                value
+              })
+            ]
+          },
+          key
+        )
+      }),
       jsx('div', {
         className: 'gli-quick-foot',
         children: jsxs('button', {

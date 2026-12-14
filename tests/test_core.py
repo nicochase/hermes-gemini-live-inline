@@ -142,7 +142,7 @@ def test_default_setup():
     assert setup["realtimeInputConfig"] == {
         "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO",
         "automaticActivityDetection": {"endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
-                                       "silenceDurationMs": 900},
+                                       "silenceDurationMs": 700},
     }
     assert setup["inputAudioTranscription"] == {} and setup["outputAudioTranscription"] == {}
     assert setup["contextWindowCompression"] == {"slidingWindow": {}}
@@ -181,14 +181,14 @@ def test_rant_lock_disables_server_vad():
     assert rtc["turnCoverage"] == "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"
 
 
-@pytest.mark.parametrize("given,expected", [(100, 400), (1800, 1800), (99999, 5000), ("bad", 900)])
+@pytest.mark.parametrize("given,expected", [(100, 400), (1800, 1800), (99999, 5000), ("bad", 700)])
 def test_silence_is_clamped(given, expected):
     rtc = core.build_setup(silence_duration_ms=given)["realtimeInputConfig"]
     assert rtc["automaticActivityDetection"]["silenceDurationMs"] == expected
 
 
 @pytest.mark.parametrize("overrides,silence,sensitivity", [
-    ({}, 900, "END_SENSITIVITY_HIGH"),
+    ({}, 700, "END_SENSITIVITY_HIGH"),
     ({"silence_duration_ms": 1400}, 1400, "END_SENSITIVITY_HIGH"),
     ({"silence_duration_ms": 2000}, 2000, "END_SENSITIVITY_LOW"),
 ])
@@ -221,10 +221,10 @@ def test_saved_settings_apply_and_overrides_win(config):
 
 def test_persona_falls_back_to_gpt_live(config):
     config["voice"] = {"gpt_live": {"instructions": "You are the secondary assistant."}}
-    assert _text(core.build_setup()).startswith("You are the secondary assistant.")
+    assert _text(core.build_setup()).split("\n\n")[1] == "You are the secondary assistant."
     config["voice"]["instructions"] = "You are Primary."
     text = _text(core.build_setup())
-    assert text.startswith("You are Primary.") and "You are the secondary assistant." not in text
+    assert text.split("\n\n")[1] == "You are Primary." and "You are the secondary assistant." not in text
 
 
 def test_policy_history_and_context(config):
@@ -238,6 +238,66 @@ def test_policy_history_and_context(config):
                    "pull the report"):
         assert needle in text
     assert "hidden" not in text
+
+
+def test_identity_defaults_to_hermes_without_profile_files(isolated_home):
+    text = _text(core.build_setup())
+    assert text.startswith("You are Hermes, co-working live by voice with the user. "
+                           "Speak naturally in first person as Hermes.")
+    assert 'Never refer to yourself as "the voice AI", "Gemini", or a separate assistant.' in text
+    assert "Your role and voice:" not in text and "You are the voice of" not in text
+    assert core._bot_identity(None) == ("Hermes", "")
+
+
+def test_identity_uses_display_name_and_capped_soul(isolated_home):
+    (isolated_home / "profile.yaml").write_text("display_name: Test Bot - Operations\n")
+    (isolated_home / "SOUL.md").write_text("\n\n  " + "a" * 1500 + "PAST_THE_CAP\n")
+    text = _text(core.build_setup())
+    assert text.startswith("You are Test Bot (Operations), co-working live by voice")
+    assert "first person as Test Bot (Operations)." in text
+    assert text.split("\n\n")[1] == "Your role and voice:\n" + "a" * 1500
+    assert "PAST_THE_CAP" not in text
+
+
+@pytest.mark.parametrize("title,name", [("Test-Bot", "Test-Bot"), ("Test Bot — Ops", "Test Bot (Ops)")])
+def test_identity_splits_only_a_spaced_role_separator(isolated_home, title, name):
+    (isolated_home / "profile.yaml").write_text(f"display_name: {title}\n", encoding="utf-8")
+    assert core._bot_identity(None)[0] == name
+
+
+def test_configured_persona_replaces_the_soul_excerpt(config, isolated_home):
+    (isolated_home / "SOUL.md").write_text("Soul text.")
+    config["voice"] = {"instructions": "Persona text."}
+    parts = _text(core.build_setup()).split("\n\n")
+    assert parts[0].startswith("You are Hermes,") and parts[1] == "Persona text."
+    assert "Soul text." not in _text(core.build_setup())
+
+
+@pytest.mark.parametrize("make", [
+    lambda path: path.mkdir(),
+    lambda path: (path.write_text("hidden"), path.chmod(0)),
+    lambda path: path.write_text("  \n\t\n"),
+])
+def test_unusable_soul_is_left_out(isolated_home, make):
+    make(isolated_home / "SOUL.md")
+    assert core._bot_identity(None) == ("Hermes", "")
+    assert "Your role and voice:" not in _text(core.build_setup())
+
+
+def test_soul_with_bad_bytes_is_still_read(isolated_home):
+    (isolated_home / "SOUL.md").write_bytes(b"\xef\xbb\xbfKeep \xff it short.")
+    assert core._bot_identity(None)[1] == "Keep \ufffd it short."
+
+
+def test_policy_is_tool_first_brief_and_steerable():
+    for mode in core.DELEGATION_MODES:
+        text = _text(core.build_setup(delegation_mode=mode))
+        for needle in ("Call the tool FIRST, before speaking a long reply.",
+                       "Say 2 to 5 natural words ('On it', 'Got it, checking', 'Adjusting that now') and stop",
+                       "never lecture or guess as a separate voice AI",
+                       "corrects, adds context, or changes direction, call steer_hermes right away",
+                       "Only use ask_hermes for a separate new request, and cancel_hermes when they ask to stop."):
+            assert needle in text
 
 
 def test_resume_handle_in_setup():
@@ -575,7 +635,7 @@ def test_routes(monkeypatch, config):
     client = TestClient(app)
     status = client.get("/status").json()
     assert status["key_found"] is False and "ok" in status["screen_capture"]
-    assert status["settings"]["silence_duration_ms"] == 900
+    assert status["settings"]["silence_duration_ms"] == 700
     assert client.get("/models").json()["ok"] is False
     assert client.post("/session", json={}).status_code == 412
     assert client.get("/settings").json()["settings"]["model"] == "gemini-4-live"
@@ -625,6 +685,16 @@ def test_result_policy_separates_acceptance_receipts_from_replies(mode):
     assert ('A message starting "[Task result" is Hermes\'s completed reply, the same one the user sees '
             "in the chat. ALWAYS speak it faithfully as soon as it arrives.") in text
     assert "(or a tool response)" not in text
+
+
+@pytest.mark.parametrize("mode", core.DELEGATION_MODES)
+def test_policy_handles_background_kanban_updates_naturally(mode):
+    text = _text(core.build_setup(delegation_mode=mode))
+    for needle in ('A message starting "[Background Kanban update"', 'Unlike "[Task result"',
+                   "do NOT read it verbatim or derail the current topic", "1 to 2 sentences",
+                   "2 to 3 when consolidating several updates", "approval or decision",
+                   "switch to it now or keep going"):
+        assert needle in core._POLICY and needle in text
 
 
 def test_log_all_turns_defaults_on(config, monkeypatch):
@@ -807,7 +877,7 @@ def test_create_session_uses_the_profiles_key_and_settings(home, monkeypatch, pr
     core.create_session({"profile": "alpha"})
     matched_fixture_key = sent["key"] == FAKE_AQ
     assert matched_fixture_key
-    assert _text(sent["body"]["bidiGenerateContentSetup"]).startswith("You are Alpha.")
+    assert _text(sent["body"]["bidiGenerateContentSetup"]).split("\n\n")[1] == "You are Alpha."
     with pytest.raises(core.GeminiApiError) as missing:
         core.create_session({})
     assert missing.value.status == 412
@@ -877,10 +947,31 @@ def test_profile_routes(home):
     assert unsaved.status_code == 200 and unsaved.json()["ok"] is False
 
 
+def test_session_identity_belongs_to_the_called_profile(home, monkeypatch, profile_secrets):
+    (home / "profile.yaml").write_text("display_name: Main Desk\n")
+    (home / "SOUL.md").write_text("Main soul.")
+    alpha = home / "profiles" / "alpha"
+    (alpha / "SOUL.md").write_text("Alpha soul.")
+    profile_secrets[home] = profile_secrets[alpha] = {"GEMINI_API_KEY": FAKE_KEY}
+    sent = []
+    monkeypatch.setattr(core, "_google_request",
+                        lambda url, key, body=None: sent.append(body) or {"name": "auth_tokens/fake"})
+    core.create_session({"profile": "alpha"})
+    text = _text(sent[-1]["bidiGenerateContentSetup"])
+    assert text.startswith("You are alpha,") and "Alpha soul." in text  # unnamed: the folder name
+    assert "Main Desk" not in text and "Main soul." not in text
+    (alpha / "profile.yaml").write_text("display_name: Alpha Bot\n")
+    core.create_session({"profile": "alpha"})
+    assert _text(sent[-1]["bidiGenerateContentSetup"]).startswith("You are Alpha Bot,")
+    core.create_session({"profile": "default"})
+    text = _text(sent[-1]["bidiGenerateContentSetup"])
+    assert text.startswith("You are Main Desk,") and "Main soul." in text and "Alpha soul." not in text
+
+
 # ── full per-profile settings ───────────────────────────────────────────────────────────────────
 
 NEW_DEFAULTS = {"delegation_mode": "engine_first", "default_video_mode": "off",
-                "default_rant_lock": False, "settle_ms": 450, "video_fps": 1.0,
+                "default_rant_lock": False, "settle_ms": 200, "video_fps": 1.0,
                 "screen_max_width": 1280, "screen_quality": 82, "fallback_to_default_key": True}
 
 
@@ -895,8 +986,11 @@ def test_new_settings_defaults_reach_status_and_settings():
 
 
 def test_manifest_matches_the_schema():
-    yaml = pytest.importorskip("yaml")
-    schema = yaml.safe_load((ROOT / "plugin.yaml").read_text())["config_schema"]
+    try:
+        from hermes_yaml import safe_load
+    except ImportError:
+        safe_load = pytest.importorskip("yaml").safe_load
+    schema = safe_load((ROOT / "plugin.yaml").read_text())["config_schema"]
     assert {key: entry["default"] for key, entry in schema.items() if key != "api_key"} == core.DEFAULT_SETTINGS
     for key in ("delegation_mode", "default_video_mode", "thinking_level"):
         assert schema[key]["default"] in schema[key]["choices"]

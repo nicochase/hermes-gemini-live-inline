@@ -26,7 +26,7 @@ async function until(condition) {
   assert.ok(condition(), 'expected host or UI update')
 }
 
-async function mount(t, { draft = false, screen = false, claimed = true } = {}) {
+async function mount(t, { draft = false, screen = false, claimed = true, settings } = {}) {
   const dom = new JSDOM('<main></main>')
   const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   globalThis.window = dom.window
@@ -83,6 +83,14 @@ async function mount(t, { draft = false, screen = false, claimed = true } = {}) 
   }
   for (const id of ['Badge', 'Button', 'Codicon', 'Input', 'PopoverContent', 'PopoverTrigger', 'SegmentedControl',
     'Select', 'SelectContent', 'SelectItem', 'SelectTrigger', 'SelectValue', 'Switch', 'Textarea']) sdk[id] = children
+  const saves = []
+  if (settings) {
+    sdk.Popover = ({ open, onOpenChange, children }) => React.createElement('div', {
+      onClick: () => { if (!open) onOpenChange(true) },
+    }, children)
+    sdk.SegmentedControl = ({ options, value, disabled, onChange }) => options.map(({ id, label }) =>
+      React.createElement('button', { key: id, disabled, 'aria-pressed': value === id, onClick: () => onChange(id) }, label))
+  }
   const modules = { '@hermes/plugin-sdk': sdk, react: React, 'react/jsx-runtime': require('react/jsx-runtime') }
   const bundle = new vm.SourceTextModule(source, { context })
   await bundle.link(specifier => {
@@ -96,7 +104,9 @@ async function mount(t, { draft = false, screen = false, claimed = true } = {}) 
     registerMany(entries) { contributions = entries },
     onDispose(fn) { dispose = fn },
     onEvent(type, fn) { assert.equal(type, '*'); eventListener = fn; return () => { eventListener = null } },
-    async rest(path) {
+    async rest(path, opts) {
+      if (path.startsWith('/status')) return { key_found: true, settings }
+      if (path.startsWith('/settings')) saves.push({ ...opts.body })
       if (path.startsWith('/profiles')) return rows
       if (path.startsWith('/session')) return { token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off' }
       if (path.startsWith('/screen-frame')) return { ok: true, data: '/9j/2Q==' }
@@ -115,6 +125,13 @@ async function mount(t, { draft = false, screen = false, claimed = true } = {}) 
     else delete globalThis.window
   })
   const command = id => contributions.find(row => row.id === 'cmd-' + id).data.run()
+  if (settings) {
+    root.render(contributions.find(row => row.id === 'trigger').render())
+    await until(() => document.querySelector('.gli-trigger-chevron'))
+    document.querySelector('.gli-trigger-chevron').click()
+    await until(() => document.querySelector('.gli-quick-timing button:enabled'))
+    return { document, saves }
+  }
   root.render(contributions.find(row => row.id === 'live-strip').render())
   command('toggle')
   const snapshot = () => stores.find(store => store.get()?.phase)?.get()
@@ -125,6 +142,23 @@ async function mount(t, { draft = false, screen = false, claimed = true } = {}) 
   return { command, composer, calls, document, state, name, logs, frames, speak, model, ask, snapshot,
     message: data => socket.message(data), event: evt => eventListener(evt) }
 }
+
+test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
+  const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
+  const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
+  const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
+  assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
+  assert.match(selected(pause), /0\.7s/)
+  assert.equal(buffer.getAttribute('aria-label'), 'Handoff buffer')
+  assert.equal(selected(buffer), undefined)
+  assert.match(buffer.textContent, /Currently 350 ms/)
+  pause.querySelectorAll('button')[2].click()
+  buffer.querySelectorAll('button')[1].click()
+  await until(() => saves.length === 2 && selected(buffer) === 'Quick')
+  assert.match(selected(pause), /1\.8s/)
+  assert.doesNotMatch(buffer.textContent, /Currently/)
+  assert.deepEqual(saves, [{ profile: 'assistant', silence_duration_ms: 1800 }, { profile: 'assistant', settle_ms: 200 }])
+})
 
 test('the open composer receives speech and the call reads back its completed reply', async t => {
   const h = await mount(t)

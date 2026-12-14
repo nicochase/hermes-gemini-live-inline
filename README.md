@@ -13,7 +13,10 @@ It installs as a standalone Hermes plugin and makes no edits to the Hermes app o
 - **Delegation:** tasks you say out loud go to your open Hermes chat (`ask_hermes`, `steer_hermes`, `cancel_hermes`), and the reply is spoken back.
 - **Rant Lock:** keep your turn open through long thinking pauses, then send it all at once.
 - **Voice switcher in chat:** change voice mid call. Voices with a bundled recording preview with zero tokens.
-- **Settings for each profile:** model, voice, delegation style, pause and settle timers, voice instructions, video frame rate, size and quality, transcript logging, default key fallback, and copying settings between profiles.
+- **Quick settings:** the arrow beside the call button (`[👁 ^]`) opens voice with previews (bundled recordings use zero tokens), End-of-turn pause, Handoff buffer, Proactive video, Start in Rant Lock, Log voice turns, default video and Delegation. Pause and buffer changes apply from the next call.
+- **Settings for each profile:** model, voice, delegation style, End-of-turn pause, Handoff buffer, voice instructions, video frame rate, size and quality, transcript logging, default key fallback, and copying settings between profiles.
+
+**End-of-turn pause** defaults to 700 ms of silence. **Handoff buffer** defaults to 200 ms to catch trailing words before a voice tool sends your request to chat. Saved timing values take precedence over these defaults.
 
 ## Install
 
@@ -67,6 +70,8 @@ Your API key stays in the Hermes backend. The Desktop app only receives the toke
 - JPEG frames of your screen or webcam, only while you share one.
 - Up to 12 recent chat messages (500 characters each) when a call starts, for context.
 - Your Hermes voice instructions (`voice.instructions`) and the extra instructions from this plugin's settings.
+- The profile's display name in the call's system instruction. If absent, the plugin uses the bot title, then the profile folder name, then “Hermes”.
+- Up to 1,500 characters from the start of the profile's `SOUL.md` when neither `voice.instructions` nor `voice.gpt_live.instructions` is set. Extra instructions in the plugin settings do not replace this excerpt.
 - The replies your agent gives to delegated tasks, so they can be spoken.
 - With Google Search grounding on (off by default), Gemini may run searches.
 
@@ -86,6 +91,7 @@ Screen Recording permission is required. No compiled binary ships with the plugi
 ### Files read and written
 
 - Profile names, `profile.yaml` display names, and which profiles have this plugin and a key, for the Settings profile switcher.
+- The active profile's `SOUL.md` for voice identity when no custom Hermes voice instructions are set.
 - Settings are saved under `plugins.entries.gemini-live-inline.settings` in a profile's `config.yaml`, including a profile you copy settings to.
 - With `log_all_turns` on (the default), spoken turns the voice answers itself are added to the chat in that profile's `state.db`.
 - Bundled recordings in `assets/voice-previews/*.mp3` are played for previews with no key and no network call.
