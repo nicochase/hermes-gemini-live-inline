@@ -26,7 +26,7 @@ async function until(condition) {
   assert.ok(condition(), 'expected host or UI update')
 }
 
-async function mount(t, { draft = false, screen = false, claimed = true, settings } = {}) {
+async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings } = {}) {
   const dom = new JSDOM('<main></main>')
   const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   globalThis.window = dom.window
@@ -48,6 +48,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, setting
       calls.push({ method, params })
       if (method === 'session.history') return { messages: [] }
       if (method === 'image.attach_bytes') return { attached: true, path: 'captured.jpg' }
+      if (method === 'session.steer') return steerResult
       if (method === 'prompt.submit') return { status: 'started' }
       throw Error(method)
     },
@@ -145,6 +146,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, setting
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.1\.1/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
@@ -233,3 +235,27 @@ test('a declined composer claim submits exactly once through the prompt RPC', as
   assert.equal(h.calls[1].params.session_id, 'runtime')
   assert.equal(h.calls[1].params.text, 'Check the report.')
 })
+
+for (const delivered of [false, undefined]) {
+  test(`desktop handles rejected steering with delivered=${delivered}`, async t => {
+    const h = await mount(t, { claimed: false, steerResult: { status: 'rejected', delivered } })
+    h.speak('Check the report.')
+    h.ask()
+    await until(() => h.snapshot().rantBuffer === '' && h.calls.length === 2)
+    h.message({ serverContent: { turnComplete: true } })
+    h.speak('Actually, check Monday instead.')
+    h.message({ toolCall: { functionCalls: [{ id: 'fix', name: 'steer_hermes', args: { message: 'Friday' } }] } })
+    if (delivered === false) {
+      await until(() => h.calls.length === 4)
+      assert.equal(h.calls[3].method, 'prompt.submit')
+      assert.equal(h.calls[3].params.text, 'Actually, check Monday instead.')
+      assert.equal(h.calls[3].params.queued, true)
+      assert.equal(h.calls[3].params.session_id, 'runtime')
+    } else {
+      await until(() => h.document.querySelector('.gli-strip details'))
+      assert.equal(h.calls.length, 3)
+      assert.match(h.document.querySelector('.gli-strip details').textContent, /check Monday instead/)
+      assert.equal(h.snapshot().rantBuffer, '')
+    }
+  })
+}

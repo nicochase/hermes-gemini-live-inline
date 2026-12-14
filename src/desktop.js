@@ -1323,6 +1323,12 @@ function LiveStrip() {
       state.rantLock && state.rantBuffer ? jsx(RantPreview, { text: state.rantBuffer, words: state.rantWordCount }) : null,
       // Rant Lock shows the buffered words itself.
       !state.rantLock && (userText || modelText) ? jsx(LiveCaptions, { agentName, modelText, userText }) : null,
+      state.unconfirmedCorrection ? jsxs('details', {
+        children: [
+          jsx('summary', { children: 'Review unconfirmed correction' }),
+          jsx('div', { className: 'gli-rant-text', children: state.unconfirmedCorrection })
+        ]
+      }) : null,
       state.lastError ? jsx('div', { className: 'gli-error', role: 'alert', children: message(state.lastError) }) : null,
       jsx('span', {
         'aria-hidden': true,
@@ -2428,7 +2434,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.1' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

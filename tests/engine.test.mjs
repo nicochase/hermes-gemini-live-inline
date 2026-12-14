@@ -2171,7 +2171,7 @@ test('a spoken cancel targets the busy chat and does not leak into the next requ
 })
 
 test('a rejected automatic steer sends the exact snapshot to the original chat', async t => {
-  const h = harness(t, { rpc: method => method === 'session.steer' ? { status: 'rejected' } : { status: 'started' } })
+  const h = harness(t, { rpc: method => method === 'session.steer' ? { status: 'rejected', delivered: false } : { status: 'started' } })
   await h.engine.start()
   h.event({ type: 'run.started', session_id: 'focused-chat' })
   h.setFocus('unrelated-chat')
@@ -2233,8 +2233,8 @@ for (const accepted of [true, false]) {
     h.input(' the morning.')
     steer.resolve(accepted ? { status: 'queued' } : { status: 'rejected' })
     await settle()
-    assert.equal(h.engine.getState().rantBuffer, accepted
-      ? ' the morning.' : '  Focus on the afternoon. And compare the morning.')
+    assert.equal(h.engine.getState().rantBuffer, ' the morning.')
+    if (!accepted) assert.equal(h.engine.getState().unconfirmedCorrection, 'Focus on the afternoon. And compare')
     h.socket.message({ serverContent: { turnComplete: true } })
     await settle()
     assert.deepEqual(h.calls.map(call => call.method), ['prompt.submit', 'session.steer'])
@@ -3048,3 +3048,56 @@ test('a retry during gateway admission leaves subsequent speech for its own turn
   assert.equal(h.calls.length, 1)
   assert.equal(h.engine.getState().rantBuffer, 'Actually, Monday instead.')
 })
+
+for (const [reason, verdict] of [
+  ['idle', () => ({ status: 'rejected', delivered: false })],
+  ['generation changed', () => { throw Object.assign(new Error('refused'), { data: { reason: 'stale_generation' } }) }],
+  ['agent unavailable', () => { throw Object.assign(new Error('refused'), { data: { reason: 'execution_not_ready' } }) }],
+  ['desktop preflight', () => { throw new Error('Session execution identity unavailable; reconnect before controlling this turn') }],
+]) {
+  test(`tool correction during task completion queues exactly once in its original chat — ${reason}`, async t => {
+    const answer = deferred()
+    const h = harness(t, { rpc: method => method === 'session.steer' ? answer.promise.then(verdict) : { status: 'queued' },
+      submitToComposer: () => { throw new Error('unexpected composer') } })
+    await h.engine.start({ videoMode: 'screen' })
+    h.event({ type: 'run.started', session_id: 'focused-chat' })
+    h.input('Actually, check Monday. Do not send it.')
+    h.tool('steer_hermes', { message: 'Send it Monday', visual_context: 'Monday selected' })
+    await h.advance(450)
+    h.event({ type: 'run.completed', session_id: 'focused-chat', payload: { text: 'Finished.' } })
+    h.setFocus('another-chat')
+    h.input(' Different question.')
+    answer.resolve()
+    await h.advance(500)
+    assert.deepEqual(h.calls.map(c => c.method), ['session.steer', 'prompt.submit'])
+    const prompt = h.calls[1].params
+    assert.equal(prompt.session_id, 'focused-chat')
+    assert.equal(prompt.text, 'Actually, check Monday. Do not send it.')
+    assert.equal(prompt.voice_context, '[Visual context: Monday selected]')
+    assert.equal(prompt.queued, true)
+    assert.equal(h.engine.getState().rantBuffer, ' Different question.')
+    assert.equal(h.engine.getState().lastError, null)
+  })
+}
+
+for (const method of ['automatic', 'tool']) {
+  for (const [reason, verdict] of [
+    ['uncertain delivery', () => ({ status: 'rejected' })],
+    ['timeout', () => { throw new Error('timeout') }],
+    ['permission refusal', () => { throw Object.assign(new Error('permission denied'), { data: { reason: 'forbidden' } }) }],
+  ]) {
+    test(`${method} correction avoids replay after ${reason}`, async t => {
+      const h = harness(t, { rpc: verdict })
+      await h.engine.start()
+      h.event({ type: 'run.started', session_id: 'focused-chat' })
+      h.input('Actually, use Monday instead.')
+      if (method === 'automatic') h.socket.message({ serverContent: { turnComplete: true } })
+      else h.tool('steer_hermes', { message: 'Use Monday' })
+      await h.advance(600)
+      assert.deepEqual(h.calls.map(c => c.method), ['session.steer'])
+      assert.equal(h.engine.getState().unconfirmedCorrection, 'Actually, use Monday instead.')
+      assert.equal(h.engine.getState().rantBuffer, '')
+      assert.match(h.engine.getState().lastError, /check the chat/i)
+    })
+  }
+}

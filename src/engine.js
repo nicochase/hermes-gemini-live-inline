@@ -748,7 +748,7 @@ function createInlineLiveEngine(deps) {
     tasks.add(task)
     updateTask(task, 'running')
     try {
-      if (!frame && !chatWasRunning && typeof submitToComposer === 'function') {
+      if (!snapshot?.sessionId && !frame && !chatWasRunning && typeof submitToComposer === 'function') {
         const baseText = transcript.trim() ? transcript : brief.trim()
         const submitText = visual ? `${baseText}\n\n[Visual context: ${visual}]` : baseText
         const address = generation?.storedSessionId || existingSession || 'new'
@@ -941,13 +941,33 @@ function createInlineLiveEngine(deps) {
       if (name === 'steer_hermes') {
         if (typeof args.message !== 'string' || !args.message.trim()) return
         const text = buildVerbatimPrompt('', args.message, cleanVisualContext(args.visual_context, state.videoMode))
-        const response = await rpc('session.steer', { session_id: sessionId, text }, 15000)
-        if (snapshot && response?.status === 'rejected') {
-          // Keep the correction in the original chat even if focus changed during the RPC.
-          await beginSubmit({}, { generation: run, snapshot: { ...snapshot, sessionId } })
+        let response
+        try {
+          response = await rpc('session.steer', { session_id: sessionId, text }, 15000)
+        } catch (error) {
+          // These refusals occur before the agent sees the text. A timeout or
+          // a plain rejection can follow delivery and must never be replayed.
+          const reason = error?.data?.reason ?? error?.reason
+          if (reason !== 'stale_generation' && reason !== 'execution_not_ready' &&
+              error?.message !== 'Session execution identity unavailable; reconnect before controlling this turn') throw error
+          response = { status: 'rejected', delivered: false }
+        }
+        if (disposed || live !== run || run.stopping || response?.voice_stopped) return
+        if (response?.status === 'rejected' && response.delivered === false) {
+          // Reserve just the original words. Newer speech belongs to the next turn.
+          const correction = snapshot?.text || (steeringTranscript.trim() ? steeringTranscript : args.message)
+          if (!snapshot && state.rantBuffer.startsWith(steeringTranscript)) {
+            setBuffer(state.rantBuffer.slice(steeringTranscript.length))
+          }
+          const options = { generation: run, snapshot: { text: correction, utterance: turn, sessionId } }
+          const context = { visual_context: args.visual_context }
+          // A tool-driven steer already holds the submission lock.
+          if (ownsSubmit) await submitTask(context, options)
+          else await beginSubmit(context, options)
           return
         }
-        if (!response || response.ok === false || response.status === 'rejected' || response.error) throw new Error('Steer rejected')
+        if (!response || response.ok === false || response.error ||
+            !['queued', 'redirected'].includes(response.status)) throw new Error('Steer unconfirmed')
         if (task?.accepted) task.steered = true
       } else {
         const response = await rpc('session.interrupt', { session_id: sessionId }, 10000)
@@ -963,10 +983,20 @@ function createInlineLiveEngine(deps) {
         submittedUtterance = Math.max(submittedUtterance, turn)
       }
     } catch {
-      if (snapshot && live === run && !run.stopping) setBuffer(snapshot.text + state.rantBuffer)
-      const action = name === 'steer_hermes' ? 'steer' : 'stop'
-      taskResult(`Hermes could not ${action} that task.`)
-      report(`Could not ${action} the Hermes task.`)
+      if (disposed || live !== run || run.stopping) return
+      if (name === 'steer_hermes') {
+        // Keep uncertain words out of the next spoken request.
+        if (!snapshot && state.rantBuffer.startsWith(steeringTranscript)) {
+          setBuffer(state.rantBuffer.slice(steeringTranscript.length))
+        }
+        publish({ unconfirmedCorrection: snapshot?.text || steeringTranscript.trim() || args.message })
+        const warning = 'Correction unconfirmed. Check the chat before repeating it.'
+        taskResult(warning)
+        report(warning)
+      } else {
+        taskResult('Hermes could not stop that task.')
+        report('Could not stop the Hermes task.')
+      }
     }
   }
 
@@ -1862,7 +1892,7 @@ function createInlineLiveEngine(deps) {
     setBuffer('', '')
     publish({
       active: true, phase: 'connecting', elapsedSec: 0, lastError: null,
-      shortGaps: 0, playbackInterruptions: 0, reconnects: 0,
+      shortGaps: 0, playbackInterruptions: 0, reconnects: 0, unconfirmedCorrection: '',
       userTranscript: '', modelTranscript: '',
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactivePref ?? true,
@@ -1941,7 +1971,7 @@ function createInlineLiveEngine(deps) {
     if (run.connection) closeSocket(run.connection)
     live = null
     publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0,
-      userTranscript: '', modelTranscript: '' })
+      userTranscript: '', modelTranscript: '', unconfirmedCorrection: '' })
     // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
     void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
