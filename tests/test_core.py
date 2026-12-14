@@ -216,11 +216,11 @@ def test_saved_settings_apply_and_overrides_win(config):
 
 
 def test_persona_falls_back_to_gpt_live(config):
-    config["voice"] = {"gpt_live": {"instructions": "You are Atlas."}}
-    assert _text(core.build_setup()).startswith("You are Atlas.")
+    config["voice"] = {"gpt_live": {"instructions": "You are the secondary assistant."}}
+    assert _text(core.build_setup()).startswith("You are the secondary assistant.")
     config["voice"]["instructions"] = "You are Primary."
     text = _text(core.build_setup())
-    assert text.startswith("You are Primary.") and "You are Atlas." not in text
+    assert text.startswith("You are Primary.") and "You are the secondary assistant." not in text
 
 
 def test_policy_history_and_context(config):
@@ -283,12 +283,17 @@ def test_key_resolution_order(config, monkeypatch):
 
 
 def test_no_credential_file_is_read(monkeypatch, isolated_home):
-    (isolated_home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
-    monkeypatch.setitem(sys.modules, "agent.secret_scope", None)  # outside Hermes
-    monkeypatch.setattr(core, "_secret", _REAL_SECRET)
-    assert core.resolve_api_key() == ("", "")
-    monkeypatch.setenv("GEMINI_API_KEY", f"  {FAKE_AQ} ")
-    assert core.resolve_api_key() == (FAKE_AQ, "GEMINI_API_KEY")
+    def forbid_open(*args, **kwargs):
+        pytest.fail("credential resolution tried to open a file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", forbid_open)
+        patch.setattr("builtins.open", forbid_open)
+        patch.setitem(sys.modules, "agent.secret_scope", None)  # outside Hermes
+        patch.setattr(core, "_secret", _REAL_SECRET)
+        assert core.resolve_api_key() == ("", "")
+        patch.setenv("GEMINI_API_KEY", f"  {FAKE_AQ} ")
+        assert core.resolve_api_key() == (FAKE_AQ, "GEMINI_API_KEY")
     source = (ROOT / "core.py").read_text()
     for gone in ("dotenv", "resolve_provider_secret", "save_env_value", "set_api_key"):
         assert gone not in source
@@ -607,6 +612,16 @@ def test_log_all_turns_defaults_on(config, monkeypatch):
 # ── profiles and transcript (real Hermes, temp home) ────────────────────────────────────────────
 
 @pytest.fixture
+def profile_secrets(monkeypatch):
+    """Supply synthetic credentials to the host's scoped loader in memory."""
+    from hermes_cli import profile_env
+
+    by_home = {}
+    monkeypatch.setattr(profile_env, "load_env_file", lambda path, **kwargs: by_home.get(Path(path).parent, {}).copy())
+    return by_home
+
+
+@pytest.fixture
 def home(monkeypatch, tmp_path):
     """A throwaway Hermes root with one named profile, real config and secret reads."""
     pytest.importorskip("hermes_state")
@@ -731,7 +746,7 @@ def test_log_voice_turn_falls_back_to_the_stored_id_off_the_chats_backend(home, 
     assert core.log_voice_turn("rt-elsewhere", "hi", "yo", "alpha", "ghost")["error"] == "That chat is not saved yet."
 
 
-def test_profile_status_and_settings_do_not_cross(home, monkeypatch):
+def test_profile_status_and_settings_do_not_cross(home, monkeypatch, profile_secrets):
     alpha = home / "profiles" / "alpha"
     # The launch process has a key in its environment; alpha has none of its own.
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
@@ -740,7 +755,7 @@ def test_profile_status_and_settings_do_not_cross(home, monkeypatch):
     assert core.status("alpha")["key_source"] == core.FALLBACK_KEY_SOURCE
     assert core.save_settings({"fallback_to_default_key": False}, "alpha")["ok"]
     assert core.status("alpha")["key_found"] is False
-    (alpha / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    profile_secrets[alpha] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
     assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
 
     assert core.save_settings({"voice": "Puck"}, "alpha")["settings"]["voice"] == "Puck"
@@ -750,9 +765,9 @@ def test_profile_status_and_settings_do_not_cross(home, monkeypatch):
     assert "Puck" not in (home / "config.yaml").read_text()
 
 
-def test_create_session_uses_the_profiles_key_and_settings(home, monkeypatch):
+def test_create_session_uses_the_profiles_key_and_settings(home, monkeypatch, profile_secrets):
     alpha = home / "profiles" / "alpha"
-    (alpha / ".env").write_text(f"GEMINI_API_KEY={FAKE_AQ}\n")
+    profile_secrets[alpha] = {"GEMINI_API_KEY": FAKE_AQ}
     (alpha / "config.yaml").write_text("voice:\n  instructions: You are Alpha.\n")
     sent = {}
 
@@ -788,12 +803,12 @@ def test_unknown_or_deleted_profile_is_rejected(home):
     assert gone.value.status == 404
 
 
-def test_list_profiles(home):
+def test_list_profiles(home, profile_secrets):
     alpha = home / "profiles" / "alpha"
     (alpha / "plugins" / core.PLUGIN_ID).mkdir(parents=True)
     (alpha / "plugins" / core.PLUGIN_ID / "plugin.yaml").write_text("name: x\n")
     (alpha / "config.yaml").write_text("plugins:\n  enabled: [gemini-live-inline]\n")
-    (alpha / ".env").write_text(f"GOOGLE_API_KEY={FAKE_KEY}\n")
+    profile_secrets[alpha] = {"GOOGLE_API_KEY": FAKE_KEY}
     (alpha / "profile.yaml").write_text("display_name: Alpha Bot\n")
     result = core.list_profiles()
     assert result["ok"] and FAKE_KEY not in str(result)
@@ -926,9 +941,9 @@ def test_session_returns_saved_settings_and_default_rant_lock(config, monkeypatc
 
 # ── default profile key fallback ────────────────────────────────────────────────────────────────
 
-def test_named_bot_borrows_the_default_key(home, monkeypatch):
+def test_named_bot_borrows_the_default_key(home, monkeypatch, profile_secrets):
     alpha = home / "profiles" / "alpha"
-    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+    profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
     for view in (core.status("alpha"), core.settings_view("alpha")):
         assert view["key_source"] == "default profile fallback" and FAKE_KEY not in str(view)
     assert core.status("default")["key_source"] == "GEMINI_API_KEY"
@@ -942,9 +957,9 @@ def test_named_bot_borrows_the_default_key(home, monkeypatch):
     borrowed = used == [FAKE_KEY]
     assert borrowed and FAKE_KEY not in str(session)
 
-    (alpha / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    profile_secrets[alpha] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
     assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
-    (alpha / ".env").unlink()
+    profile_secrets.pop(alpha)
     (alpha / "config.yaml").write_text(
         "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        fallback_to_default_key: false\n")
     assert core.status("alpha")["key_found"] is False
@@ -953,8 +968,8 @@ def test_named_bot_borrows_the_default_key(home, monkeypatch):
     assert missing.value.status == 412
 
 
-def test_fallback_when_the_process_is_the_named_bot(home, monkeypatch):
-    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+def test_fallback_when_the_process_is_the_named_bot(home, monkeypatch, profile_secrets):
+    profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
     monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
     assert core.status()["key_source"] == "default profile fallback"
 
@@ -966,13 +981,13 @@ def test_no_key_anywhere(home):
 
 # ── saving the key ──────────────────────────────────────────────────────────────────────────────
 
-def test_copy_settings_copies_everything_but_secrets(home):
+def test_copy_settings_copies_everything_but_secrets(home, profile_secrets):
     alpha = home / "profiles" / "alpha"
     (home / "config.yaml").write_text(
         "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n"
         f"        api_key: {FAKE_KEY}\n        voice: Puck\n        delegation_mode: balanced\n"
         "        settle_ms: 700\n        instructions: Be brief.\n")
-    (home / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    profile_secrets[home] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
     (alpha / "config.yaml").write_text("voice:\n  instructions: You are Alpha.\n")
     result = core.copy_settings("default", "alpha")
     assert result["ok"] and result["from_profile"] == "default" and result["to_profile"] == "alpha"
@@ -1107,8 +1122,8 @@ def test_voice_preview_request_and_cache(monkeypatch):
     assert missing.value.status == 412
 
 
-def test_preview_cache_is_per_profile_with_shared_key_and_display_name(home, monkeypatch):
-    (home / ".env").write_text(f"GEMINI_API_KEY={FAKE_KEY}\n")
+def test_preview_cache_is_per_profile_with_shared_key_and_display_name(home, monkeypatch, profile_secrets):
+    profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
     monkeypatch.setattr(core, "_bot_name", lambda home: "Demo")
     calls = _fake_tts(monkeypatch)
     assert not core.preview_voice("Kore", "default")["cached"]
@@ -1201,7 +1216,7 @@ def test_voice_preview_needs_a_key(monkeypatch):
     assert err.value.status == 412 and not calls
 
 
-def test_voice_preview_route_uses_the_profiles_name_and_key(home, monkeypatch, caplog):
+def test_voice_preview_route_uses_the_profiles_name_and_key(home, monkeypatch, caplog, profile_secrets):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi import FastAPI
@@ -1210,7 +1225,7 @@ def test_voice_preview_route_uses_the_profiles_name_and_key(home, monkeypatch, c
     caplog.set_level("DEBUG")
     # This bare app binds no scope for its own profile: its key is in the process env, as after startup.
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
-    (home / "profiles" / "alpha" / ".env").write_text(f"GEMINI_API_KEY={FAKE_AQ}\n")
+    profile_secrets[home / "profiles" / "alpha"] = {"GEMINI_API_KEY": FAKE_AQ}
     (home / "profiles" / "alpha" / "profile.yaml").write_text("display_name: Alpha\n")
     api = _load("glive_inline_preview_api", ROOT / "dashboard" / "plugin_api.py")
     monkeypatch.setattr(api.core, "_PREVIEW_ASSETS_DIR", core._PREVIEW_ASSETS_DIR)
@@ -1357,7 +1372,7 @@ def test_profile_listing_matches_hermes(isolated_home):
 
 # ── new routes ──────────────────────────────────────────────────────────────────────────────────
 
-def test_new_routes(home, monkeypatch, caplog):
+def test_new_routes(home, monkeypatch, caplog, profile_secrets):
     pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
     from fastapi import FastAPI
@@ -1379,7 +1394,7 @@ def test_new_routes(home, monkeypatch, caplog):
 
     assert post("/api-key", json={"profile": "alpha", "api_key": FAKE_AQ}).status_code == 404
     assert not (home / "profiles" / "alpha" / ".env").exists() and not (home / ".env").exists()
-    (home / "profiles" / "alpha" / ".env").write_text(f"GEMINI_LIVE_API_KEY={FAKE_AQ}\n")
+    profile_secrets[home / "profiles" / "alpha"] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
     assert client.get("/voices", params={"profile": "alpha"}).json()["source"] == "google"
     assert client.get("/voices").json()["source"] == "curated"
     assert client.get("/voices", params={"profile": "nobody"}).status_code == 404
@@ -1409,9 +1424,10 @@ def test_sync_profiles_copies_real_files(tmp_path):
     sync = _load("glive_inline_sync", ROOT / "scripts" / "sync_profiles.py")
     source = tmp_path / "plugins" / sync.PLUGIN_ID
     for name in ("core.py", "desktop/plugin.js", "tests/test_core.py", "__pycache__/core.pyc",
-                 ".pytest_cache/x", ".env"):
+                 ".pytest_cache/x"):
         (source / name).parent.mkdir(parents=True, exist_ok=True)
         (source / name).write_text(name)
+    assert ".env" in sync._SKIP_FILES(str(source), [".env"])
     for name in ("alpha", "doc", "qa-a", "zz-b", "shell", "gone", ".deleted"):
         (tmp_path / "profiles" / name).mkdir(parents=True)
         if name != "shell":
