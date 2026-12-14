@@ -11,15 +11,19 @@ It installs as a standalone Hermes plugin and makes no edits to the Hermes app o
 - **Webcam:** show Gemini what is in front of you.
 - **Proactive Video:** Gemini can speak up when something relevant appears on screen or camera.
 - **Delegation:** tasks you say out loud go to your open Hermes chat (`ask_hermes`, `steer_hermes`, `cancel_hermes`), and the reply is spoken back.
-- **Spoken summaries:** Short answers are spoken directly. For longer replies and lists, Gemini aims for one or two sentences with the outcome and any decision you need to make. The full response stays in chat. For very long replies Gemini sees excerpts from the beginning and end, so check the full text before approving anything.
+- **Spoken summaries:** Short answers are spoken directly. For longer replies and lists, Gemini aims for one or two sentences with the outcome and any decision you need to make. The full response stays in chat. For very long replies, the plugin keeps the opening and ending and looks for a short approval or blocker in the middle. Excerpts can miss details. Check the full answer before approving anything.
 - **Rant Lock:** keep your turn open through long thinking pauses, then send it all at once.
 - **Voice switcher in chat:** change voice mid call. Voices with a bundled recording preview with zero tokens.
 - **Quick settings:** the arrow beside the call button (`[👁 ^]`) opens voice with previews (bundled recordings use zero tokens), End-of-turn pause, Handoff buffer, Proactive video, Start in Rant Lock, Log voice turns, default video and Delegation. Pause and buffer changes apply from the next call.
 - **Settings for each profile:** model, voice, delegation style, End-of-turn pause, Handoff buffer, voice instructions, video frame rate, size and quality, transcript logging, default key fallback, and copying settings between profiles.
 
-**End-of-turn pause** defaults to 700 ms of silence. **Handoff buffer** defaults to 200 ms to catch trailing words before a voice tool sends your request to chat. Saved timing values take precedence over these defaults.
+**End-of-turn pause** defaults to 700 ms of silence. A ready reply also waits for this pause after the last transcribed words. **Handoff buffer** defaults to 200 ms to catch trailing words before a voice tool sends your request to chat. Saved timing values take precedence over these defaults.
 
 **Engine-first** uses your transcript for requests and corrections. A delayed Gemini summary alone cannot start a new task in this mode. Balanced mode retains the fallback to a Gemini summary if transcription is unavailable.
+
+Gemini is asked to acknowledge a handoff immediately while Hermes works. The acknowledgment confirms receipt only. A longer task can still take time to complete.
+
+Playback adds a little headroom after repeated short gaps. Planned socket changes wait for the current reply when possible. A server deadline or a lost connection can still interrupt playback.
 
 Hover over the call timer to check short audio gaps, interruptions that stopped queued playback, and unexpected socket reconnects. These counters reset each call. They do not record speech or distinguish intentional interruptions from accidental ones.
 

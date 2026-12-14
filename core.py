@@ -34,7 +34,7 @@ from typing import Any, Iterator, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live-inline"
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 TOKEN_URL = f"{API_ROOT}/v1beta/auth_tokens"
@@ -763,7 +763,7 @@ With no video shared, leave the field out.
 - Call cancel_hermes only when the user wants the work stopped.
 
 Results:
-- A pending tool response is only a receipt. Never treat it as a finished result.
+- A pending tool response is only a receipt. Give the short acknowledgment immediately, once. Never treat it as a finished result.
 - A message starting "[Task result" is a short completed reply. Give the answer directly.
 - A message starting "[Spoken summary" is a longer completed reply. Summarize it in 1 or 2 short \
 conversational sentences, at most 40 words. Start with the outcome or blocker. End with the \

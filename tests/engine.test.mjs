@@ -256,7 +256,7 @@ test('tool acknowledgment precedes RPC and ask submits verbatim to the focused c
   h.input('day.\n  Use both accounts.')
   h.tool('ask_hermes', { request: 'Check Friday', visual_context: 'Dashboard shows two accounts' }, 'request-1')
   assert.deepEqual(h.socket.frames.at(-1), {
-    toolResponse: { functionResponses: [{ id: 'request-1', name: 'ask_hermes', response: { status: 'pending' } }] },
+    toolResponse: { functionResponses: [{ id: 'request-1', name: 'ask_hermes', response: { status: 'pending', instruction: 'Acknowledge once now in a few words. Wait for the result.' } }] },
   })
   assert.equal(h.calls.length, 0)
   h.socket.message({ serverContent: { turnComplete: true } })
@@ -2571,7 +2571,7 @@ test('a background completion waits for the voice task and 2.5 seconds of quiet'
 test('background completions consolidate after the model turn and audio playback finish', async t => {
   const h = harness(t)
   await h.engine.start()
-  const modelTurn = { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] }
+  const modelTurn = { parts: [{ inlineData: { mimeType: 'audio/pcm', data: Buffer.alloc(48000 * 3).toString('base64') } }] }
   h.socket.message({ serverContent: { modelTurn } })
   h.event({ type: 'turn.completed', session_id: 'focused-chat', message: { display_kind: 'cron' }, payload: {
     persisted_turn: { final_assistant_row_id: 1 }, text: 'The draft is ready.',
@@ -2799,7 +2799,7 @@ test('result delivery waits for scheduled audio and the live microphone to quiet
   const h = harness(t)
   await h.engine.start()
   h.socket.message({ serverContent: { turnComplete: true, modelTurn: {
-    parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }],
+    parts: [{ inlineData: { mimeType: 'audio/pcm', data: Buffer.alloc(48000 * 22).toString('base64') } }],
   } } })
   h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text: 'Report completed.' } })
   await h.advance(21000)
@@ -3164,4 +3164,213 @@ test('a duplicate steer waiting on delivery cannot take the next sentence', asyn
   await h.advance(600)
   assert.deepEqual(h.calls.map(c => c.method), ['session.steer'])
   assert.equal(h.engine.getState().rantBuffer, ' Another question.')
+})
+
+for (const delay of [50, 100, 250, 450, 900]) {
+  test('interrupted readback keeps a single question across an ASR gap of ' + delay + 'ms', async t => {
+    const h = harness(t)
+    await h.engine.start()
+    h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text: 'Friday is booked.' } })
+    await h.advance(1200)
+    h.socket.message({ serverContent: { interrupted: true, inputTranscription: { text: 'Wait, can you check' } } })
+    await h.advance(delay)
+    h.input(' the Friday budget for me?')
+    h.socket.message({ serverContent: { turnComplete: true } })
+    await h.advance(2000)
+    assert.deepEqual(h.calls.map(c => c.params.text), ['Wait, can you check the Friday budget for me?'])
+  })
+}
+
+test('an interrupted Rant Lock waits for explicit Send even through tool calls and turn completion', async t => {
+  const h = harness(t)
+  await h.engine.start({ rantLock: true })
+  h.record(new Float32Array(2048).fill(0.1))
+  h.socket.message({ serverContent: { interrupted: true, inputTranscription: { text: 'First part of my rant' } } })
+  h.tool('ask_hermes', { request: 'First part' })
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(3000)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.engine.getState().rantBuffer, 'First part of my rant')
+  h.input(' and my last point.')
+  const sent = h.engine.sendRant()
+  await h.advance(1200)
+  await sent
+  assert.deepEqual(h.calls.map(c => c.params.text), ['First part of my rant and my last point.'])
+})
+
+for (const ms of [400, 700, 1200, 1800, 5000]) {
+  test('a ready result respects a pause of ' + ms + 'ms', async t => {
+    const h = harness(t, { rest: path => path === '/session' ? { token: 'test-fixture', silence_duration_ms: ms } : undefined })
+    await h.engine.start()
+    await h.advance(3000)
+    h.input('Please check the calendar.')
+    h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Friday is booked.' } })
+    await h.advance(ms - 1)
+    assert.equal(clientTexts(h.socket).length, 0)
+    await h.advance(1)
+    assert.equal(clientTexts(h.socket).length, 1)
+  })
+}
+
+test('a streamed composer answer matches history and a full turn echo without row IDs', async t => {
+  const reply = 'Ready.\n' + 'Agenda item.\n'.repeat(200) + 'Requires written approval.\n' +
+    'Prep item.\n'.repeat(150) + 'Should I proceed?'
+  const h = harness(t, { submitToComposer: () => true, history: () => ({ messages: [
+    { role: 'user', text: 'Draft the report' }, { role: 'assistant', text: reply },
+  ] }) })
+  await h.engine.start()
+  h.input('Draft the report')
+  h.tool('ask_hermes', { request: 'Draft the report' })
+  await h.advance(1300)
+  const emit = (type, payload) => h.event({ type, session_id: 'focused-chat', payload })
+  for (let i = 0; i < reply.length; i += 37) emit('message.delta', { text: reply.slice(i, i + 37) })
+  emit('message.complete', { status: 'complete' })
+  await settle()
+  assert.equal(h.engine.getState().activeDelegation.status, 'done')
+  emit('turn.completed', { text: reply })
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(2000)
+  assert.equal(clientTexts(h.socket).length, 1)
+  assert.match(clientTexts(h.socket)[0], /Requires written approval\.[\s\S]*Should I proceed\?$/)
+})
+
+test('excerpt boundaries preserve whole amounts and negative instructions', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  const text = 'x '.repeat(523) + '$250' + ' ... '.repeat(100) + 'Do not book.'.padEnd(919, '.') + '?'
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text } })
+  await h.advance(1200)
+  assert.match(clientTexts(h.socket)[0], /\$250[\s\S]*Do not book/)
+})
+
+function pcmChunk(h, text = '') {
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: Buffer.alloc(4800, 63).toString('base64') } }] },
+    ...(text ? { outputTranscription: { text } } : {}),
+  } })
+}
+
+test('repeated short slips rebuild playback lead and reduce gaps', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  pcmChunk(h)
+  for (const delay of [260, 120, 120]) {
+    await h.advance(delay)
+    pcmChunk(h)
+  }
+  assert.equal(h.engine.getState().shortGaps, 2)
+  assert.ok(Math.abs(h.sources[3].at - h.sources[2].at - 0.1) < 1e-9)
+})
+
+test('an audio chunk arriving during a fade starts softly', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  pcmChunk(h)
+  await h.advance(249)
+  pcmChunk(h)
+  assert.equal(h.sources[1].buffer.getChannelData(0)[0], 0)
+})
+
+test('an ended audio device cannot hold a result forever', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  pcmChunk(h)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Done.' } })
+  await h.advance(3000)
+  assert.equal(h.sources[0].stopped, true)
+  assert.equal(clientTexts(h.socket).length, 1)
+})
+
+test('verbatim playback on an interruption cannot become a user instruction', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  const text = 'Friday morning is open for the planning meeting.'
+  pcmChunk(h, text)
+  h.socket.message({ serverContent: { interrupted: true, inputTranscription: { text } } })
+  await h.advance(2500)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.engine.getState().rantBuffer, '')
+})
+
+test('speech while acknowledging a submitted tool becomes one correction', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Check Friday calendar.')
+  h.tool('ask_hermes', { request: 'Check Friday calendar.' })
+  await h.advance(450)
+  h.socket.message({ serverContent: { outputTranscription: { text: 'On it.' } } })
+  h.input(' Also check Monday.')
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1000)
+  assert.deepEqual(h.calls.map(c => c.method), ['prompt.submit', 'session.steer'])
+  assert.equal(h.calls[1].params.text.trim(), 'Also check Monday.')
+})
+
+test('server rotation drains the open turn before replacing its socket', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  const first = h.socket
+  first.message({ serverContent: { outputTranscription: { text: 'Still speaking.' } }, goAway: { timeLeft: '5s' } })
+  await h.advance(500)
+  assert.equal(first.readyState, 1)
+  first.message({ serverContent: { turnComplete: true } })
+  await h.advance(100)
+  assert.equal(first.readyState, 3)
+  assert.equal(h.sockets.length, 2)
+})
+
+test('a trailing phrase during acknowledgment updates the pending request instead of starting another job', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Find the latest error report')
+  h.tool('ask_hermes', { request: 'Find the latest error report' })
+  await h.advance(450)
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Checking.' } } })
+  h.input(' for the billing service')
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1300)
+  assert.deepEqual(h.calls.map(c => c.method), ['prompt.submit', 'session.steer'])
+  assert.equal(h.calls[1].params.text.trim(), 'for the billing service')
+})
+
+test('turnComplete on a cancelled readback does not submit an unfinished interruption', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.socket.message({ serverContent: { interrupted: true, turnComplete: true, inputTranscription: { text: 'Please check the' } } })
+  await h.advance(300)
+  assert.equal(h.calls.length, 0)
+  h.input(' billing service logs.')
+  await h.advance(1150)
+  assert.equal(h.calls.length, 0)
+  await h.advance(50)
+  assert.deepEqual(h.calls.map(c => c.params.text), ['Please check the billing service logs.'])
+})
+
+test('a ready reply cannot cut off the start of a spoken acknowledgment', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Check the schedule')
+  await h.advance(1600)
+  h.tool('ask_hermes', { request: 'Check the schedule' })
+  await h.advance(250)
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Friday is open.' } })
+  assert.deepEqual(clientTexts(h.socket), [])
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Checking.' } } })
+  await h.advance(650)
+  assert.deepEqual(clientTexts(h.socket), [])
+  h.socket.message({ serverContent: { turnComplete: true } })
+  assert.equal(clientTexts(h.socket).length, 1)
+})
+
+test('a goAway deadline takes priority over a stalled model turn', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  const first = h.socket
+  first.message({ serverContent: { outputTranscription: { text: 'Still speaking.' } }, goAway: { timeLeft: '2s' } })
+  await h.advance(499)
+  assert.equal(first.readyState, 1)
+  await h.advance(1)
+  assert.equal(first.readyState, 3)
+  assert.equal(h.sockets.length, 2)
 })

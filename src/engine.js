@@ -66,19 +66,36 @@ function wordCount(text) {
   return text.match(/\S+/g)?.length ?? 0
 }
 
-// Keep both ends as deltas arrive. A final decision often follows pages of detail.
+// Keep completion identity separate from the much smaller spoken excerpt.
+// Bound unusually large streams while reserving the ending for decisions.
+function boundedReply(text) {
+  return text.length <= 65536 ? text : text.slice(0, 32768) + text.slice(-32768)
+}
+
 function voiceExcerpt(text) {
   if (text.length <= INLINE_LIVE_RESULT_LIMIT) return text
-  const head = text.slice(0, 1050)
-  const tail = text.slice(-920)
-  return head + '\n[… details in chat …]\n' + tail
+  const marker = '\n[… details in chat …]\n'
+  // Trim only split words. Don't lose a whole sentence in scripts without spaces.
+  const opening = limit => {
+    const head = text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
+    return /\S/.test(text[limit]) ? head.replace(/(^|\s)\S{1,80}$/, '$1') : head
+  }
+  const start = opening(1050)
+  const tail = text.slice(-920).replace(/^[\uDC00-\uDFFF]/, '')
+  const end = /\S/.test(text.at(-921)) ? tail.replace(/^\S{1,80}(?=\s|$)/, '') : tail
+  const middle = text.slice(start.length, text.length - end.length)
+  const decision = middle.split(/\n|(?<=[.!?])\s+/).find(line =>
+    line.length <= 360 && /\b(?:approv\w*|permission|requires? consent|must not|do not|cannot proceed|blocked)\b/i.test(line))
+  if (!decision) return start + marker + end
+  const budget = INLINE_LIVE_RESULT_LIMIT - end.length - decision.length - 2 * marker.length
+  return opening(Math.min(start.length, budget)) + marker + decision + marker + end
 }
 
 function spokenResult(text) {
-  const reply = voiceExcerpt(String(text).trim())
-    .replace(/\S{0,80}\n\[… details in chat …\]\n\S{0,80}/, '\n[… details in chat …]\n')
+  const full = String(text).trim()
+  const reply = voiceExcerpt(full)
   const structured = /^(?:[ \t]*(?:[-*•]|\d+[.)])\s+|[ \t]*(?:\||```))/m.test(reply)
-  if (!structured && wordCount(reply) <= 38 && reply.length <= 280) {
+  if (!structured && full.length <= 280 && wordCount(reply) <= 38) {
     return { reply, instruction: '[Task result — speak this answer clearly and faithfully to the user]' }
   }
   // The entire written answer stays in Hermes. Ask Live for meaning, not a
@@ -247,20 +264,22 @@ function createInlineLiveEngine(deps) {
     if (!urgent && (tasks.size || submitting || turnOpen || live.thinking || pendingRant)) return retry(500)
     const now = nowImpl()
     const quietFor = now - (live.lastInputAt ?? 0)
+    // Give Gemini time to start the short tool acknowledgment before clientContent.
+    if (live.ackUntil > now) return retry(live.ackUntil - now)
     // A turn that has sent nothing for a while is treated as over, so a lost turnComplete cannot
     // hold results back for the rest of the call.
     if (turnOpen) {
-      const staleIn = (live.lastModelAt ?? 0) + STALE_TURN_MS - now
+      const staleIn = (live.lastModelAt ?? 0) + (live.runtime?.staleTurnMs ?? STALE_TURN_MS) - now
       if (staleIn > 0) return retry(staleIn)
       turnOpen = false
-      if (quietFor >= NOTICE_QUIET_MS) utteranceEnded = true
+      if (quietFor >= (live.runtime?.silenceMs ?? NOTICE_QUIET_MS)) utteranceEnded = true
       live.thinking = false
       refreshPhase(live)
     }
     const ranting = live.connection.rantLock && (live.connection.activity || pendingRant)
     const activeMic = state.micLevel > 0.025 && (!urgent || now - (live.lastMeterAt ?? now) < NOTICE_STALE_METER_MS)
     if (ranting || live.playing.size || activeMic) return retry(500)
-    const quietMs = urgent ? NOTICE_QUIET_MS : BACKGROUND_QUIET_MS
+    const quietMs = Math.max(live.runtime?.silenceMs ?? NOTICE_QUIET_MS, urgent ? 0 : BACKGROUND_QUIET_MS)
     if (quietFor < quietMs) return retry(quietMs - quietFor)
     if (urgent) {
       if (!clientText(notices[0])) return retry(500)
@@ -369,7 +388,7 @@ function createInlineLiveEngine(deps) {
     return {
       turn: event.turn_id ?? event.payload?.turn_id,
       admission: eventAdmission(event),
-      text: text.toLowerCase().trim().replace(/\s+/g, ' '),
+      text: boundedReply(text).toLowerCase().trim().replace(/\s+/g, ' '),
     }
   }
 
@@ -413,7 +432,7 @@ function createInlineLiveEngine(deps) {
     const admission = eventAdmission(event)
     if (!confirmed && task.admission && admission && admission !== task.admission) return
     if (CHAT_DELTA_EVENTS.has(event.type)) {
-      task.partial = voiceExcerpt(task.partial + (payload.text ?? payload.delta ?? ''))
+      task.partial = boundedReply(task.partial + (payload.text ?? payload.delta ?? ''))
       return
     }
     if (event.type === 'message.start') {
@@ -484,7 +503,7 @@ function createInlineLiveEngine(deps) {
       } else {
         // Older completions lack row ids. A late history read might already show another turn.
         const last = rows.at(-1)
-        if (last?.role !== 'assistant' || !text || last.text !== text) return false
+        if (last?.role !== 'assistant' || !text || typeof last.text !== 'string' || boundedReply(last.text) !== boundedReply(text)) return false
         users = []
         for (let i = rows.length - 2; i >= 0 && rows[i].role === 'user'; --i) users.push(rows[i])
       }
@@ -632,7 +651,7 @@ function createInlineLiveEngine(deps) {
     const text = completionText(payload, belongsToActiveChat ? run.externalPartial : '')
     const suppressed = nonReply(event, text) || (payload.partial && !failedCompletion(event))
     if (belongsToActiveChat && delta && !suppressed) {
-      run.externalPartial = voiceExcerpt(run.externalPartial + (payload.text ?? payload.delta ?? ''))
+      run.externalPartial = boundedReply(run.externalPartial + (payload.text ?? payload.delta ?? ''))
     }
     const backgroundSignal = Boolean(belongsToActiveChat && run?.activeTurnIsBackground)
     if (belongsToActiveChat && endsMessage) {
@@ -1037,6 +1056,10 @@ function createInlineLiveEngine(deps) {
       if (!call?.name) continue
       const supported = INLINE_LIVE_TOOLS.has(call.name)
       const run = connection.run
+      if (connection.rantLock && connection.activity && !pendingRant) {
+        responses.push({ id: call.id, name: call.name, scheduling: 'SILENT', response: { status: 'listening' } })
+        continue
+      }
       const repeatedId = call.id && run.toolIds.has(call.id)
       if (supported && call.id) run.toolIds.add(call.id)
       // A retry can have a fresh ID. Never let its settle window consume the
@@ -1050,12 +1073,15 @@ function createInlineLiveEngine(deps) {
           response: { status: consumed ? 'already_submitted' : 'duplicate' } })
         continue
       }
-      responses.push({ id: call.id, name: call.name, response: supported ? { status: 'pending' } : { error: 'Unknown tool' } })
+      responses.push({ id: call.id, name: call.name, response: supported ? { status: 'pending', instruction: 'Acknowledge once now in a few words. Wait for the result.' } : { error: 'Unknown tool' } })
       if (!supported) continue
       fresh.push(call)
     }
     if (responses.length) send(connection, { toolResponse: { functionResponses: responses } })
-    if (fresh.length) asked = true
+    if (fresh.length) {
+      asked = true
+      connection.run.ackUntil = nowImpl() + 650
+    }
     for (const { name, args = {} } of fresh) {
       if (name === 'steer_hermes' && connection.run.delegationMode === 'engine_first') {
         // Corrections need the same transcription buffer and submission lock as new requests.
@@ -1077,10 +1103,16 @@ function createInlineLiveEngine(deps) {
     if (state.phase !== phase) publish({ phase })
   }
 
+  function rememberPlayback(run, text) {
+    run.lastPlaybackText = text
+    run.lastPlaybackWords = contentWords(text)
+  }
+
   function flushAudio(run) {
+    clearTimeoutImpl(run.playbackWatch)
     if (run.playing.size) {
       run.lastPlaybackEndAt = nowImpl()
-      if (spoken || modelText) run.lastPlaybackWords = contentWords(spoken || modelText)
+      if (spoken || modelText) rememberPlayback(run, spoken || modelText)
     }
     for (const [source, gain] of run.playing) {
       source.onended = null
@@ -1089,6 +1121,7 @@ function createInlineLiveEngine(deps) {
       gain.disconnect()
     }
     run.playing.clear()
+    run.slips = 0
     run.playAt = 0
     run.playTail = null
   }
@@ -1109,11 +1142,17 @@ function createInlineLiveEngine(deps) {
     const gap = now - run.playAt
     const continuing = gap < 0
     const shortSlip = run.playAt > 0 && gap >= 0 && gap < 0.08 && run.audioTurn === run.playbackTurn
-    if (shortSlip) state.shortGaps += 1
+    if (shortSlip) {
+      publish({ shortGaps: state.shortGaps + 1 })
+      run.slips = nowImpl() - (run.lastSlipAt ?? -Infinity) < 1500 ? run.slips + 1 : 1
+      run.lastSlipAt = nowImpl()
+    } else if (!continuing) run.slips = 0
     run.audioTurn = run.playbackTurn
-    const startAt = continuing ? run.playAt : now + (shortSlip ? 0.012 : PLAYBACK_LEAD_S)
+    // A single slip costs 12 ms. Repeated slips restore a little more headroom.
+    const lead = shortSlip ? Math.min(0.072, 0.012 + 0.03 * (run.slips - 1)) : PLAYBACK_LEAD_S
+    const startAt = continuing ? run.playAt : now + lead
     const endAt = startAt + buffer.duration
-    if (!continuing) {
+    if (!continuing || (run.playTail && now >= run.playTail.fadeOutAt)) {
       const fadeSamples = Math.min(48, samples.length)
       for (let i = 0; i < fadeSamples; i += 1) samples[i] *= i / fadeSamples
     }
@@ -1132,8 +1171,9 @@ function createInlineLiveEngine(deps) {
     source.onended = () => {
       run.playing.delete(source)
       if (!run.playing.size) {
+        clearTimeoutImpl(run.playbackWatch)
         run.lastPlaybackEndAt = nowImpl()
-        if (spoken || modelText) run.lastPlaybackWords = contentWords(spoken || modelText)
+        if (spoken || modelText) rememberPlayback(run, spoken || modelText)
       }
       source.disconnect()
       gain.disconnect()
@@ -1142,6 +1182,15 @@ function createInlineLiveEngine(deps) {
     }
     source.start(startAt)
     run.playAt = endAt
+    // A suspended device or a missing onended must not block notices forever.
+    clearTimeoutImpl(run.playbackWatch)
+    run.playbackWatch = setTimeoutImpl(() => {
+      if (live !== run || !run.playing.size || run.stopping) return
+      if (ctx.state === 'suspended') void Promise.resolve(ctx.resume?.()).catch(() => {})
+      flushAudio(run)
+      refreshPhase(run)
+      deliverNotices()
+    }, (endAt - now) * 1000 + 2000)
     run.playTail = { gain: gain.gain, fadeOutAt }
     run.playing.set(source, gain)
   }
@@ -1226,37 +1275,58 @@ function createInlineLiveEngine(deps) {
     const content = frame.serverContent
     if (content) {
       const input = content.inputTranscription?.text
+      if (content.modelTurn || content.outputTranscription || content.interrupted || content.turnComplete ||
+          content.interactionStatus === 'IDLE') run.ackUntil = 0
       const playback = run.playing.size || nowImpl() - (run.lastPlaybackEndAt ?? -Infinity) < 400
       let echo = false
-      if (typeof input === 'string' && input.length && playback && !content.interrupted) {
+      if (typeof input === 'string' && input.length && playback) {
         const words = contentWords(input)
-        echo = words.size >= 3 && (overlaps(words, contentWords(spoken), 0.6) ||
+        // Keep genuine corrections that reuse names or numbers during barge-in.
+        const verbatim = value => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
+        const phrase = verbatim(input)
+        echo = content.interrupted
+          ? phrase.split(' ').length >= 3 && (' ' + verbatim(spoken || modelText || run.lastPlaybackText || '') + ' ').includes(' ' + phrase + ' ')
+          : words.size >= 3 && (overlaps(words, contentWords(spoken), 0.6) ||
           (run.lastPlaybackWords && overlaps(words, run.lastPlaybackWords, 0.6)) || matchesReadback(run, words))
       }
       if (typeof input === 'string' && input.length && !echo) {
+        const gap = nowImpl() - run.lastInputAt
         run.lastInputAt = nowImpl()
-        const lateInput = turnOpen && asked && !readback && !content.interrupted
-        const newUtterance = utteranceEnded && !lateInput && !run.finishInputSettle && input.trim()
+        const followUp = asked && submittedUtterance === utterance && !readback && Boolean(input.trim())
+        const lateInput = turnOpen && asked && !readback && !content.interrupted && !followUp
+        const continuingInterruption = run.interruptedTurnTimer != null && run.interruptionHasSpeech
+        const newUtterance = followUp || (!continuingInterruption && utteranceEnded &&
+          !lateInput && !run.finishInputSettle && input.trim())
         if (newUtterance) {
           recoverInterruptedTurn(run)
           utterance += 1
+          // A trailing clause during the tool acknowledgment belongs to the task
+          // already in progress, unless it clearly starts a new request.
+          if (followUp && turnOpen && !content.interrupted && gap < (run.runtime?.silenceMs ?? NOTICE_QUIET_MS)) {
+            run.continuationTurn = utterance
+          }
           utteranceEnded = asked = replyNudged = promiseNudged = turnHandled = false
           if (run.delegationMode === 'engine_first') turnInterrupted = false
           spoken = modelText = ''
         }
         const caption = newUtterance || !state.userTranscript ? input.trimStart() : state.userTranscript + input
-        const buffer = lateInput && submittedUtterance === utterance ? state.rantBuffer : state.rantBuffer + input
+        const buffer = state.rantBuffer + input
         setBuffer(buffer, caption.slice(-INLINE_LIVE_CAPTION_LIMIT))
+        if (continuingInterruption && run.interruptedTurnTimer != null) {
+          clearTimeoutImpl(run.interruptedTurnTimer)
+          run.interruptedTurnTimer = setTimeoutImpl(() => recoverInterruptedTurn(run), interruptionDelay(run))
+        }
       }
       if (content.interrupted) {
-        if (run.playing.size) state.playbackInterruptions += 1
+        if (run.playing.size) publish({ playbackInterruptions: state.playbackInterruptions + 1 })
         flushAudio(run)
         run.thinking = false
         // An interruption can carry the last ASR chunk of the cancelled turn.
         // Recover those words even if Gemini never sends a turnComplete.
-        if (run.delegationMode === 'engine_first' && !asked && state.rantBuffer.trim() &&
+        if (!connection.rantLock && run.delegationMode === 'engine_first' && !asked && state.rantBuffer.trim() &&
           run.interruptedTurnTimer == null) {
-          const settleMs = run.runtime?.settleMs ?? DEFAULT_SETTLE_MS
+          run.interruptionHasSpeech = Boolean(input?.trim())
+          const settleMs = run.interruptionHasSpeech ? interruptionDelay(run) : (run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
           run.interruptedTurnTimer = setTimeoutImpl(() => recoverInterruptedTurn(run), settleMs)
         }
         // The server has cancelled the generation, so the turn is over for queued results.
@@ -1295,15 +1365,18 @@ function createInlineLiveEngine(deps) {
 
     // IN_PROGRESS means more output may follow, so only IDLE or a bare turnComplete ends a turn.
     const status = content?.interactionStatus
-    if ((content?.turnComplete && status !== 'IN_PROGRESS') || status === 'IDLE') {
+    // A completed *cancelled model turn* does not end the new human sentence.
+    const unfinishedInterruption = content?.interrupted && run.interruptedTurnTimer != null &&
+      run.interruptionHasSpeech && !content.inputTranscription?.finished && !/[.!?]\s*$/.test(state.rantBuffer)
+    if (!unfinishedInterruption && ((content?.turnComplete && status !== 'IN_PROGRESS') || status === 'IDLE')) {
       if (endTurn(run)) {
-        if (frame.goAway) void connect(run)
+        if (frame.goAway) rotateWhenQuiet(run, frame.goAway.timeLeft)
         return
       }
     }
     refreshPhase(run)
     if (content?.interrupted) deliverNotices()
-    if (frame.goAway) void connect(run)
+    if (frame.goAway) rotateWhenQuiet(run, frame.goAway.timeLeft)
   }
 
   function wantsAnswer(text) {
@@ -1330,12 +1403,14 @@ function createInlineLiveEngine(deps) {
   }
 
   function delegateEngineTurn(run) {
+    if (run.connection?.rantLock) return false
     if (asked || pendingRant || submittedUtterance === utterance) return false
     const inFlight = run.submittingTranscript
     const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
     const heard = text.trim()
     const words = wordCount(heard)
-    const steer = words <= MAX_STEERING_WORDS && STEERING_PREFIX.test(heard) &&
+    const continuation = run.continuationTurn === utterance && heard && !wantsAnswer(heard) && !isAcknowledgement(heard)
+    const steer = (continuation || (words <= MAX_STEERING_WORDS && STEERING_PREFIX.test(heard))) &&
       (submitting || tasks.size || busyCallSession(run))
     if (!steer && ((words < 3 && !isExplicitQuestion(heard)) || isAcknowledgement(heard))) return false
 
@@ -1346,6 +1421,10 @@ function createInlineLiveEngine(deps) {
     if (steer) void controlTask('steer_hermes', { message: text }, snapshot)
     else void beginSubmit({}, { generation: run, snapshot })
     return true
+  }
+
+  function interruptionDelay(run) {
+    return Math.max(run.runtime?.silenceMs ?? NOTICE_QUIET_MS, run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
   }
 
   function recoverInterruptedTurn(run) {
@@ -1372,13 +1451,14 @@ function createInlineLiveEngine(deps) {
     const heard = state.rantBuffer.trim()
     const said = (spoken || modelText).trim()
     if (said && (run.playing.size || nowImpl() - (run.lastPlaybackEndAt ?? -Infinity) < 400)) {
-      run.lastPlaybackWords = contentWords(said)
+      rememberPlayback(run, said)
     }
     const engineFirst = run.delegationMode === 'engine_first'
     if (recovered || (engineFirst && !interrupted && delegateEngineTurn(run))) {
       deliverNotices()
       return false
     }
+    if (run.connection?.rantLock && !pendingRant && heard) return false
     const eligible = (wordCount(heard) >= 3 || (engineFirst && isExplicitQuestion(heard))) && !isAcknowledgement(heard)
     const waiting = !interrupted && !asked && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
       eligible
@@ -1466,7 +1546,7 @@ function createInlineLiveEngine(deps) {
         socket.onclose = () => {
           if (run.connection !== connection || live !== run || run.stopping) return
           run.connection = null
-          state.reconnects += 1
+          publish({ reconnects: state.reconnects + 1 })
           void connect(run)
         }
         resolve()
@@ -1501,9 +1581,30 @@ function createInlineLiveEngine(deps) {
     }
   }
 
+  // Scheduled refreshes can wait for a sentence to end. Network loss cannot.
+  function rotateWhenQuiet(run, timeLeft) {
+    const seconds = Number.parseFloat(timeLeft)
+    const limit = Number.isFinite(seconds) ? Math.max(0, seconds * 1000 - 1500) : 12000
+    run.rotateBy = Math.min(run.rotateBy ?? Infinity, nowImpl() + limit)
+    clearTimeoutImpl(run.rotateTimer)
+    const attempt = () => {
+      if (live !== run || run.stopping) return
+      const remaining = run.rotateBy - nowImpl()
+      if (run.connection && (turnOpen || run.thinking || run.ackUntil > nowImpl() || run.connection.activity) && remaining > 0) {
+        run.rotateTimer = setTimeoutImpl(attempt, Math.min(100, remaining))
+        return
+      }
+      run.rotateBy = undefined
+      return connect(run)
+    }
+    return attempt()
+  }
+
   function connect(run) {
     if (run.stopping) return Promise.resolve()
     if (run.connecting) return run.connecting
+    clearTimeoutImpl(run.rotateTimer)
+    run.rotateBy = undefined
     run.connecting = Promise.resolve().then(async () => {
       do {
         if (live !== run || run.stopping) return
@@ -1547,6 +1648,8 @@ function createInlineLiveEngine(deps) {
             logAllTurns: result.log_all_turns !== false,
             defaultVideoMode: INLINE_LIVE_VIDEO_MODES.includes(result.default_video_mode) ? result.default_video_mode : 'off',
             runtime: {
+              staleTurnMs: ['medium', 'high'].includes(result.thinking_level) ? 20000 : STALE_TURN_MS,
+              silenceMs: clampInlineSetting(result.silence_duration_ms, 400, 5000, NOTICE_QUIET_MS),
               settleMs: clampInlineSetting(result.settle_ms, 150, 1500, DEFAULT_SETTLE_MS),
               videoFps: clampInlineSetting(result.video_fps, 0.5, 2, INLINE_LIVE_DEFAULT_VIDEO_FPS),
               screenMaxWidth: Math.round(clampInlineSetting(result.screen_max_width, 640, 1920, 1280)),
@@ -1585,7 +1688,7 @@ function createInlineLiveEngine(deps) {
         run.logAllTurns = run.allowLogging && logAllTurns
         if (capture?.timer !== undefined && previousRuntime?.videoFps !== runtime.videoFps) scheduleVideoPoll(capture)
         clearTimeoutImpl(run.rotation)
-        run.rotation = setTimeoutImpl(() => { void connect(run) }, 600000)
+        run.rotation = setTimeoutImpl(() => { rotateWhenQuiet(run) }, 600000)
         publish({
           model, voice: run.voice, videoFps: runtime.videoFps, proactiveVideo: run.proactivePref,
           rantLock: run.rantLock ?? false,
@@ -1657,7 +1760,17 @@ function createInlineLiveEngine(deps) {
       }
       if (audioPaused || !connection || (connection.rantLock && pendingRant)) return
       if (connection.rantLock && !connection.activity) {
-        if (level < 0.01 || !realtime({ activityStart: {} })) return
+        if (level < 0.01) {
+          // Keep one quiet mic block so an initial consonant survives the level gate.
+          connection.preRoll = samples.slice()
+          return
+        }
+        if (!realtime({ activityStart: {} })) return
+        if (connection.preRoll) {
+          const data = encoder(connection.preRoll)
+          connection.preRoll = null
+          if (data) realtime({ audio: { data, mimeType: 'audio/pcm;rate=16000' } })
+        }
         connection.activity = true
       }
       const data = encoder(samples)
@@ -1806,7 +1919,7 @@ function createInlineLiveEngine(deps) {
     if (reconnect && run.videoMode === mode && live === run &&
       run.connection?.proactiveVideo !== proactiveFor(run.proactivePref, mode)) {
       run.resumeHandle = ''
-      await Promise.all([firstFrame, connect(run)])
+      await Promise.all([firstFrame, rotateWhenQuiet(run)])
     } else {
       await firstFrame
     }
@@ -1863,7 +1976,7 @@ function createInlineLiveEngine(deps) {
       live[field] = value
     }
     publish({ [key]: value })
-    return live ? connect(live) : Promise.resolve()
+    return live ? (field === 'proactivePref' ? rotateWhenQuiet(live) : connect(live)) : Promise.resolve()
   }
 
   function setVoice(voice) {
@@ -1964,6 +2077,7 @@ function createInlineLiveEngine(deps) {
     if (!run) return Promise.resolve()
     if (run.stopping) return run.stopped
     run.stopping = true
+    clearTimeoutImpl(run.rotateTimer)
     run.stopped = stopRun(run)
     return run.stopped
   }
@@ -2013,6 +2127,7 @@ function createInlineLiveEngine(deps) {
     if (disposed) return
     const muted = !state.muted
     publish({ muted, micLevel: 0 })
+    if (muted && live?.connection) live.connection.preRoll = null
     if (muted && live?.connection && !live.connection.rantLock) realtime({ audioStreamEnd: true })
   }
 
