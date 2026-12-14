@@ -1223,7 +1223,10 @@ function LiveStrip() {
                       })
                     : null,
                   videoOn ? jsx('span', { children: sharing ? `· ${fpsText}` : `· Webcam ${fpsText}` }) : null,
-                  jsx('span', { children: `· ${clock(state.elapsedSec)}` }),
+                  jsx('span', {
+                    title: `Short audio gaps ${state.shortGaps ?? 0} · Playback interruptions ${state.playbackInterruptions ?? 0} · Reconnects ${state.reconnects ?? 0}`,
+                    children: `· ${clock(state.elapsedSec)}`
+                  }),
                   delegation ? jsx('span', { className: 'gli-chip', title: delegation, children: delegation }) : null
                 ]
               })

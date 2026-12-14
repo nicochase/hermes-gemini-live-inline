@@ -748,12 +748,18 @@ function createInlineLiveEngine(deps) {
     let transcript = snapshot?.text ?? state.rantBuffer
     const brief = typeof args.request === 'string' ? args.request : ''
     const visual = cleanVisualContext(args.visual_context, visualMode ?? state.videoMode)
+    if (!transcript.trim() && fromTool && generation?.delegationMode === 'engine_first') {
+      // A delayed call can invent a new instruction after a readback. Leave
+      // the turn open for late speech without submitting the model's brief.
+      if (submittedUtterance === utterance) return
+      asked = false
+      report('No new speech captured. Nothing was submitted to Hermes.')
+      return
+    }
     if (!transcript.trim() && !brief.trim()) {
       if (fromTool) taskResult('No Hermes request was provided.')
       return
     }
-    // The model re-calling ask_hermes with its own paraphrase after this utterance was already
-    // sent verbatim would make Hermes do the same work twice.
     if (fromTool && !transcript.trim() && generation && repeatsEarlierAsk(generation, brief)) return
     const existingSession = snapshot?.sessionId || callSession(generation)
     const storedId = generation?.storedSessionId
@@ -762,7 +768,7 @@ function createInlineLiveEngine(deps) {
       (generation && other.generation === generation && !other.sessionId))
     const chatWasRunning = generation?.chatBusy || sessionTasks.length > 0 || Boolean(deps.isSessionBusy?.(existingSession))
     const task = {
-      id: `voice-${++taskNumber}`, summary: (brief.trim() || transcript.trim()).slice(0, 160),
+      id: `voice-${++taskNumber}`, summary: (transcript.trim() || brief.trim()).slice(0, 160),
       accepted: false, awaiting: 1, events: [], verifications: [], partial: '', sessionId: null,
       storedSessionId: generation?.storedSessionId || '', generation,
       profile: generation ? generation.profileFields.profile : profileFields().profile,
@@ -823,9 +829,9 @@ function createInlineLiveEngine(deps) {
         finishTask(task, 'error', '', true)
         return
       }
-      if (!snapshot && turn === utterance) transcript = state.rantBuffer
+      if (!snapshot && turn === utterance && state.rantBuffer.startsWith(transcript)) transcript = state.rantBuffer
       params.text = transcript.trim() ? transcript : brief.trim()
-      const voiceContext = buildVerbatimPrompt('', brief, context)
+      const voiceContext = buildVerbatimPrompt('', generation?.delegationMode === 'engine_first' ? '' : brief, context)
       if (voiceContext) params.voice_context = voiceContext
       // A declined composer can have emitted events before the gateway submit begins.
       task.events = []
@@ -878,7 +884,9 @@ function createInlineLiveEngine(deps) {
       const run = options?.generation
       if (disposed || (run && (live !== run || run.stopping))) return
       if (waitForInput) await settleInput(run)
-      if (!disposed && (!run || (live === run && !run.stopping))) await submitTask(args, options, waitForInput)
+      if (disposed || (run && (live !== run || run.stopping))) return
+      if (options?.steer) await controlTask('steer_hermes', args, null, true)
+      else await submitTask(args, options, waitForInput)
     }).finally(() => { if (submitting === submission) submitting = null })
     submitting = submission
     return submission
@@ -917,18 +925,30 @@ function createInlineLiveEngine(deps) {
     return id && (run.chatBusy || deps.isSessionBusy?.(id)) ? id : null
   }
 
-  async function controlTask(name, args, snapshot) {
+  async function controlTask(name, args, snapshot, ownsSubmit = false) {
     const run = live
     const turn = snapshot?.utterance ?? utterance
     const prefix = run?.submittingTranscript
     const steeringTranscript = prefix && state.rantBuffer.startsWith(prefix)
       ? state.rantBuffer.slice(prefix.length) : state.rantBuffer
-    await submitting
+    if (!ownsSubmit) await submitting
     if (disposed || live !== run || run?.stopping) return
-    const activeSession = snapshot ? callSession(run) : null
-    const task = args.delegation_id
-      ? Array.from(tasks).find(entry => entry.id === args.delegation_id)
-      : Array.from(tasks).findLast(entry => !snapshot || entry.generation === run || (activeSession && entry.sessionId === activeSession))
+    if (!snapshot && name === 'steer_hermes' && run.delegationMode === 'engine_first') {
+      if (!steeringTranscript.trim() || !state.rantBuffer.startsWith(steeringTranscript)) {
+        if (submittedUtterance === turn) return
+        if (turn === utterance) asked = false
+        report('No new correction captured. The Hermes task was left unchanged.')
+        return
+      }
+      args = { ...args, message: steeringTranscript }
+    }
+    const activeSession = callSession(run)
+    const scoped = Array.from(tasks).filter(entry => entry.generation === run || (activeSession && entry.sessionId === activeSession))
+    const task = args.delegation_id ? scoped.find(entry => entry.id === args.delegation_id) : scoped.at(-1)
+    if (args.delegation_id && !task) {
+      taskResult('That Hermes task is no longer active in this chat.')
+      return
+    }
     if (!snapshot && task?.accepted && !task.sessionId) {
       taskResult('The new chat is still opening. Try again once the request appears.')
       return
@@ -938,6 +958,8 @@ function createInlineLiveEngine(deps) {
       // The earlier task already finished, so a correction is a new request, not a lost one.
       if (snapshot) {
         await beginSubmit({}, { generation: run, snapshot })
+      } else if (ownsSubmit) {
+        await submitTask({ visual_context: args.visual_context }, { generation: run }, true)
       } else if (name === 'steer_hermes' && typeof args.message === 'string' && args.message.trim()) {
         await beginSubmit({ request: args.message, visual_context: args.visual_context }, { generation: live }, true)
       } else if (name !== 'steer_hermes') {
@@ -984,7 +1006,7 @@ function createInlineLiveEngine(deps) {
     for (const call of calls) {
       if (!call?.name) continue
       const supported = INLINE_LIVE_TOOLS.has(call.name)
-      responses.push({ id: call.id, name: call.name, response: supported ? { status: 'accepted' } : { error: 'Unknown tool' } })
+      responses.push({ id: call.id, name: call.name, response: supported ? { status: 'pending' } : { error: 'Unknown tool' } })
       if (!supported || (call.id && connection.run.toolIds.has(call.id))) continue
       if (call.id) connection.run.toolIds.add(call.id)
       fresh.push(call)
@@ -992,7 +1014,10 @@ function createInlineLiveEngine(deps) {
     if (responses.length) send(connection, { toolResponse: { functionResponses: responses } })
     if (fresh.length) asked = true
     for (const { name, args = {} } of fresh) {
-      if (name !== 'ask_hermes') {
+      if (name === 'steer_hermes' && connection.run.delegationMode === 'engine_first') {
+        // Corrections need the same transcription buffer and submission lock as new requests.
+        void beginSubmit(args ?? {}, { generation: connection.run, steer: true }, true)
+      } else if (name !== 'ask_hermes') {
         void controlTask(name, args ?? {})
       } else {
         const rant = pendingRant?.timer !== undefined ? pendingRant : null
@@ -1036,8 +1061,14 @@ function createInlineLiveEngine(deps) {
     const samples = buffer.getChannelData(0)
     for (let i = 0; i < samples.length; i += 1) samples[i] = pcm.getInt16(i * 2, true) / 32768
     const now = ctx.currentTime
-    const continuing = run.playAt > now + 0.005
-    const startAt = continuing ? run.playAt : now + PLAYBACK_LEAD_S
+    // Keep nearly contiguous chunks together. Reapplying the full startup buffer
+    // to every small scheduling slip creates audible pauses mid-word.
+    const gap = now - run.playAt
+    const continuing = gap < 0
+    const shortSlip = run.playAt > 0 && gap >= 0 && gap < 0.08 && run.audioTurn === run.playbackTurn
+    if (shortSlip) state.shortGaps += 1
+    run.audioTurn = run.playbackTurn
+    const startAt = continuing ? run.playAt : now + (shortSlip ? 0.012 : PLAYBACK_LEAD_S)
     const endAt = startAt + buffer.duration
     if (!continuing) {
       const fadeSamples = Math.min(48, samples.length)
@@ -1051,7 +1082,7 @@ function createInlineLiveEngine(deps) {
     const fadeOutAt = endAt - Math.min(0.002, buffer.duration)
     gain.gain.setValueAtTime(1, fadeOutAt)
     gain.gain.linearRampToValueAtTime(0, endAt)
-    if (continuing && run.playTail) run.playTail.gain.cancelScheduledValues(run.playTail.fadeOutAt)
+    if (continuing && run.playTail && now < run.playTail.fadeOutAt) run.playTail.gain.cancelScheduledValues(run.playTail.fadeOutAt)
     source.buffer = buffer
     source.connect(gain)
     gain.connect(ctx.destination)
@@ -1175,6 +1206,7 @@ function createInlineLiveEngine(deps) {
         setBuffer(buffer, caption.slice(-INLINE_LIVE_CAPTION_LIMIT))
       }
       if (content.interrupted) {
+        if (run.playing.size) state.playbackInterruptions += 1
         flushAudio(run)
         run.thinking = false
         // An interruption can carry the last ASR chunk of the cancelled turn.
@@ -1282,6 +1314,7 @@ function createInlineLiveEngine(deps) {
 
   // Runs once per model turn. True when it sent a reply reminder and the frame is finished.
   function endTurn(run) {
+    run.playbackTurn += 1
     turnOpen = false
     utteranceEnded = true
     const recovered = recoverInterruptedTurn(run)
@@ -1390,6 +1423,7 @@ function createInlineLiveEngine(deps) {
         socket.onclose = () => {
           if (run.connection !== connection || live !== run || run.stopping) return
           run.connection = null
+          state.reconnects += 1
           void connect(run)
         }
         resolve()
@@ -1827,7 +1861,7 @@ function createInlineLiveEngine(deps) {
     const pinnedSessionId = sessionId && sessionId !== 'new' ? sessionId : ''
     const storedSessionId = (typeof opts.storedSessionId === 'string' && opts.storedSessionId.trim()) || ''
     const run = {
-      resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
+      playbackTurn: 0, resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
@@ -1845,6 +1879,7 @@ function createInlineLiveEngine(deps) {
     setBuffer('', '')
     publish({
       active: true, phase: 'connecting', elapsedSec: 0, lastError: null,
+      shortGaps: 0, playbackInterruptions: 0, reconnects: 0,
       userTranscript: '', modelTranscript: '',
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactivePref ?? true,
@@ -3160,7 +3195,10 @@ function LiveStrip() {
                       })
                     : null,
                   videoOn ? jsx('span', { children: sharing ? `· ${fpsText}` : `· Webcam ${fpsText}` }) : null,
-                  jsx('span', { children: `· ${clock(state.elapsedSec)}` }),
+                  jsx('span', {
+                    title: `Short audio gaps ${state.shortGaps ?? 0} · Playback interruptions ${state.playbackInterruptions ?? 0} · Reconnects ${state.reconnects ?? 0}`,
+                    children: `· ${clock(state.elapsedSec)}`
+                  }),
                   delegation ? jsx('span', { className: 'gli-chip', title: delegation, children: delegation }) : null
                 ]
               })

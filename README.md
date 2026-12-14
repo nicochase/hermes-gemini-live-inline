@@ -18,6 +18,10 @@ It installs as a standalone Hermes plugin and makes no edits to the Hermes app o
 
 **End-of-turn pause** defaults to 700 ms of silence. **Handoff buffer** defaults to 200 ms to catch trailing words before a voice tool sends your request to chat. Saved timing values take precedence over these defaults.
 
+**Engine-first** uses your transcript for requests and corrections. A delayed Gemini summary alone cannot start a new task in this mode. Balanced mode retains the fallback to a Gemini summary if transcription is unavailable.
+
+Hover over the call timer to check short audio gaps, interruptions that stopped queued playback, and unexpected socket reconnects. These counters reset each call. They do not record speech or distinguish intentional interruptions from accidental ones.
+
 ## Install
 
 ```bash
