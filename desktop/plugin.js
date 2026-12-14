@@ -32,6 +32,16 @@ const INLINE_LIVE_SOCKET = 'wss://generativelanguage.googleapis.com/ws/google.ai
 const INLINE_LIVE_TOOLS = new Set(['ask_hermes', 'steer_hermes', 'cancel_hermes'])
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
+// A task result waits this long after the user's last transcribed words before it is read.
+const NOTICE_QUIET_MS = 1200
+// Lead before the first chunk of a reply, so a late second chunk does not leave a hole.
+const PLAYBACK_LEAD_S = 0.15
+const STALE_TURN_MS = 8000
+const ACKNOWLEDGEMENT = /^(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?right|sounds good|perfect|nice|yes|yeah|no|nope|sure)\b[\s\S]{0,24}$/i
+const ACKNOWLEDGEMENT_PREFIX = /^\s*(?:(?:ok(?:ay)?|thanks?|thank you|cool|great|got it|all ?right|sounds good|perfect|nice|yes|yeah|no|nope|sure)\b[\s,.!]*)+/i
+// A result waits at most this long for the user to go quiet, so steady room noise cannot hold it.
+const NOTICE_MAX_WAIT_MS = 6000
+const WANTS_ANSWER = /\?|^\s*(?:(?:so|and|but|okay|ok|um|uh|wait|well|like),?\s+)*(?:what|why|how|when|where|who|which|is|are|was|were|do|does|did|can|could|would|will|should|have|has|tell|show|give|send|check|find|make|get|put|go|let(?!['’]s talk)|pull|open|draft|explain|walk|i\s+(?:need|want|['’]d\s+like)|you(?:['’]re|\s+are)\s+not)\b/i
 const INLINE_LIVE_VIDEO_MODES = ['off', 'screen', 'webcam']
 const INLINE_LIVE_DEFAULT_VIDEO_FPS = 1
 
@@ -50,7 +60,7 @@ function buildVerbatimPrompt(rantBuffer = '', brief = '', visualContext = '') {
 }
 
 function detectUnfiredPromise(text) {
-  return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn)ing)\b|\b(?:checking|pulling|updating|sending|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text)
+  return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|draft|present|message|text|email|bring\s+(?:it|that|them|those|up)|show\s+(?:you|them)\s+(?:the|those|that|it|them|your|his|her|their)\b|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn|draft|present|messag|email|bring)ing)\b|\b(?:checking|pulling|updating|sending|drafting|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text)
 }
 
 function isBusyAdmission(issue) {
@@ -123,12 +133,22 @@ function createInlineLiveEngine(deps) {
   let utterance = 0
   let utteranceEnded = true
   let asked = false
-  let nudged = false
+  let replyNudged = false
+  let promiseNudged = false
+  // A model turn is open from the first output (or a text we send) until its real end. Text sent
+  // with turnComplete interrupts an open turn, so results and notices wait for it to close.
+  let turnOpen = false
+  let turnInterrupted = false
+  let turnHandled = false
+  // True while the open turn is one reading a task result aloud.
+  let readback = false
   let submittedUtterance = -1
   let spoken = ''
   let modelText = ''
   const tasks = new Set()
   const notices = []
+  const noticeTimes = []
+  let deliverTimer = null
   const reported = new WeakSet()
   const idleWaiters = []
 
@@ -174,7 +194,36 @@ function createInlineLiveEngine(deps) {
   function taskResult(text) {
     const reply = String(text).trim().slice(0, INLINE_LIVE_RESULT_LIMIT)
     const message = `[Task result — speak this answer clearly and faithfully to the user]:\n${reply}`
-    if (!disposed && !clientText(message)) notices.push(message)
+    if (disposed) return
+    notices.push(message)
+    noticeTimes.push(nowImpl())
+    deliverNotices()
+  }
+
+  // Sends queued results when no model turn is open and the user has not spoken in the last
+  // moment; anything else would cut off her current sentence or talk over the user.
+  function deliverNotices() {
+    clearTimeoutImpl(deliverTimer)
+    deliverTimer = null
+    if (disposed || !notices.length) return
+    const retry = ms => { deliverTimer = setTimeoutImpl(deliverNotices, Math.max(50, ms)) }
+    if (!live?.connection) return retry(500)
+    const now = nowImpl()
+    const quietFor = now - (live.lastInputAt ?? 0)
+    const overdue = now - (noticeTimes[0] ?? now) >= NOTICE_MAX_WAIT_MS
+    // A turn that has sent nothing for a while is treated as over, so a lost turnComplete cannot
+    // hold results back for the rest of the call.
+    const busy = turnOpen && now - (live.lastModelAt ?? 0) < STALE_TURN_MS
+    const ranting = live.connection.rantLock && (live.connection.activity || pendingRant)
+    if (busy || ranting) return retry(500)
+    if (!overdue && quietFor < NOTICE_QUIET_MS) return retry(Math.min(NOTICE_QUIET_MS - quietFor, NOTICE_MAX_WAIT_MS - (now - noticeTimes[0])))
+    if (!clientText(notices[0])) return retry(500)
+    notices.shift()
+    noticeTimes.shift()
+    live.lastModelAt = now
+    openTurn()
+    readback = true
+    turnInterrupted = false
   }
 
   function updateTask(task, status) {
@@ -516,7 +565,7 @@ function createInlineLiveEngine(deps) {
     for (let i = 0; i < samples.length; i += 1) samples[i] = pcm.getInt16(i * 2, true) / 32768
     const now = ctx.currentTime
     const continuing = run.playAt > now + 0.005
-    const startAt = continuing ? run.playAt : now + 0.06
+    const startAt = continuing ? run.playAt : now + PLAYBACK_LEAD_S
     const endAt = startAt + buffer.duration
     if (!continuing) {
       const fadeSamples = Math.min(48, samples.length)
@@ -561,7 +610,7 @@ function createInlineLiveEngine(deps) {
     } catch { /* chat logging is best-effort */ }
   }
 
-  function settleDirectTurn(run) {
+  function settleDirectTurn(run, wasReadback = false) {
     if (run.finishDirectTurn || asked || pendingRant || submittedUtterance === utterance) return
     const sessionId = callSession(run)
     const timer = setTimeoutImpl(() => run.finishDirectTurn(), 300)
@@ -570,7 +619,9 @@ function createInlineLiveEngine(deps) {
       run.finishDirectTurn = null
       if (cancel || asked || pendingRant || submittedUtterance === utterance) return
       const userText = state.rantBuffer.trim()
-      const assistantText = spoken.trim()
+      // A task result read aloud is already in the chat as Hermes's reply; logging it again would
+      // pair it with whatever the user said over it.
+      const assistantText = wasReadback ? '' : spoken.trim()
       if (!userText && !assistantText) return
       // Consume the completed turn before starting any asynchronous chat work.
       const target = sessionId || callSession(run)
@@ -595,7 +646,7 @@ function createInlineLiveEngine(deps) {
         run.lastInputAt = nowImpl()
         if (utteranceEnded && !run.finishInputSettle && !run.finishDirectTurn && input.trim()) {
           utterance += 1
-          utteranceEnded = asked = nudged = false
+          utteranceEnded = asked = replyNudged = promiseNudged = false
           spoken = modelText = ''
         }
         setBuffer(state.rantBuffer + input)
@@ -603,14 +654,21 @@ function createInlineLiveEngine(deps) {
       if (content.interrupted) {
         flushAudio(run)
         run.thinking = false
+        // The server has cancelled the generation, so the turn is over for queued results.
+        readback = turnOpen = false
+        turnInterrupted = true
         run.finishDirectTurn?.(true)
         utteranceEnded = true
-        asked = nudged = false
+        asked = replyNudged = promiseNudged = false
         spoken = modelText = ''
       } else {
         if (content.interactionStatus) run.thinking = content.interactionStatus === 'IN_PROGRESS'
         else if (content.turnComplete) run.thinking = false
         else if (content.modelTurn || content.outputTranscription) run.thinking = true
+        if (content.modelTurn || content.outputTranscription) {
+          run.lastModelAt = nowImpl()
+          openTurn()
+        }
         for (const part of content.modelTurn?.parts ?? []) {
           if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
           if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
@@ -625,15 +683,74 @@ function createInlineLiveEngine(deps) {
 
     if (Array.isArray(frame.toolCall?.functionCalls)) handleTools(connection, frame.toolCall.functionCalls)
 
-    if (!content?.interrupted && (content?.turnComplete || content?.interactionStatus === 'IDLE')) {
-      utteranceEnded = true
-      if (!asked && !nudged && state.rantBuffer.trim() && detectUnfiredPromise(spoken || modelText)) {
-        nudged = clientText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
+    // IN_PROGRESS means more output may follow, so only IDLE or a bare turnComplete ends a turn.
+    const status = content?.interactionStatus
+    if ((content?.turnComplete && status !== 'IN_PROGRESS') || status === 'IDLE') {
+      if (endTurn(run)) {
+        if (frame.goAway) void connect(run)
+        return
       }
-      settleDirectTurn(run)
     }
     refreshPhase(run)
     if (frame.goAway) void connect(run)
+  }
+
+  function wantsAnswer(text) {
+    return WANTS_ANSWER.test(text) || WANTS_ANSWER.test(text.replace(ACKNOWLEDGEMENT_PREFIX, ''))
+  }
+
+  function isAcknowledgement(text) {
+    if (!ACKNOWLEDGEMENT.test(text) || text.includes('?')) return false
+    return !WANTS_ANSWER.test(text.replace(ACKNOWLEDGEMENT_PREFIX, ''))
+  }
+
+  function openTurn() {
+    turnOpen = true
+    turnHandled = false
+    turnInterrupted = false
+  }
+
+  function sendText(text) {
+    if (!clientText(text)) return false
+    if (live) live.lastModelAt = nowImpl()
+    openTurn()
+    return true
+  }
+
+  // Runs once per model turn. True when it sent a reply reminder and the frame is finished.
+  function endTurn(run) {
+    turnOpen = false
+    utteranceEnded = true
+    if (turnHandled) {
+      deliverNotices()
+      return false
+    }
+    turnHandled = true
+    const wasReadback = readback
+    const interrupted = turnInterrupted
+    readback = turnInterrupted = false
+    const heard = state.rantBuffer.trim()
+    const said = (spoken || modelText).trim()
+    const waiting = !interrupted && !asked && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
+      (heard.match(/\S+/g)?.length ?? 0) >= 3 && !isAcknowledgement(heard)
+    if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
+      // The user asked something and got silence, or spoke over a result being read aloud.
+      // Ask once for the answer and keep the turn open so the reply is logged beside it.
+      replyNudged = sendText(wasReadback
+        ? `[Reply reminder] While you were reading that result, the user said: "${heard.slice(-600)}". Answer it now, or call ask_hermes if it is about their work.`
+        : '[Reply reminder] The user finished speaking and is waiting. Answer now, or call ask_hermes if it is about their work.')
+      if (replyNudged) {
+        if (wasReadback) spoken = modelText = ''
+        refreshPhase(run)
+        return true
+      }
+    }
+    if (!wasReadback && !asked && !promiseNudged && heard && detectUnfiredPromise(said)) {
+      promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
+    }
+    settleDirectTurn(run, wasReadback)
+    deliverNotices()
+    return false
   }
 
   function closeSocket(connection) {
@@ -813,7 +930,8 @@ function createInlineLiveEngine(deps) {
           phase: run.playing.size ? 'speaking' : run.thinking ? 'thinking' : 'listening',
         })
         if (!previousRuntime && live === run) void setVideoMode(run.videoMode ?? defaultVideoMode)
-        while (notices.length && clientText(notices[0])) notices.shift()
+        turnOpen = readback = turnInterrupted = false
+        deliverNotices()
         if (!optionsChanged) break
       } while (live === run)
     }).catch(async () => {
@@ -1111,7 +1229,7 @@ function createInlineLiveEngine(deps) {
     }
     live = run
     run.history = recentHistory(run)
-    asked = nudged = false
+    asked = replyNudged = promiseNudged = readback = turnOpen = turnInterrupted = turnHandled = false
     utteranceEnded = true
     spoken = modelText = ''
     publish({
@@ -1200,6 +1318,9 @@ function createInlineLiveEngine(deps) {
     tasks.clear()
     for (const resolve of idleWaiters.splice(0)) resolve()
     notices.length = 0
+    noticeTimes.length = 0
+    clearTimeoutImpl(deliverTimer)
+    deliverTimer = null
     void stop()
   }
 
