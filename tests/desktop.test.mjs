@@ -35,7 +35,7 @@ function screenOverlaySwitch(document) {
 }
 
 async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings, fullSettings = false,
-  overlay = false, activeQuick = false, accessibility = null } = {}) {
+  overlay = false, activeQuick = false, accessibility = null, turnOrigin } = {}) {
   const dom = new JSDOM('<main></main>')
   const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   globalThis.window = dom.window
@@ -131,6 +131,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
         saved = { ...saved, ...patch }
       }
       if (path.startsWith('/profiles')) return rows
+      if (path.startsWith('/turn-origin?')) return turnOrigin?.(path, opts)
       if (path.startsWith('/session')) return {
         token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off', overlay_supported: Boolean(overlay),
         desktop_control: saved?.desktop_control ?? false, accessibility_granted: accessibility,
@@ -197,9 +198,24 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
     message: data => socket.message(data), event: evt => eventListener(evt) }
 }
 
+test('the call looks up persisted row IDs through the profile-scoped turn-origin endpoint', async t => {
+  const origin = []
+  const h = await mount(t, { turnOrigin: (path, opts) => {
+    origin.push({ path, opts })
+    return { ok: true, background: false, rows: [] }
+  } })
+  const startupCalls = h.calls.length
+  h.event({ type: 'turn.completed', session_id: 'runtime', payload: {
+    text: 'The report is ready.', persisted_turn: { user_row_ids: [101, 102] },
+  } })
+  await until(() => h.frames.some(frame => frame.clientContent?.turns[0].parts[0].text.endsWith('\nThe report is ready.')))
+  assert.deepEqual(origin, [{ path: '/turn-origin?row_ids=101%2C102&profile=assistant', opts: undefined }])
+  assert.equal(h.calls.length, startupCalls)
+})
+
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.2/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.3/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')

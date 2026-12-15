@@ -455,6 +455,14 @@ function getEngine(target = captureTarget()) {
       if (!onCallHost(connection, windowConnection)) throw new Error('The call connection is no longer focused.')
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
+    turnOrigin: async (ids, pf) => {
+      if (!onCallHost(connection, windowConnection)) return null
+      try {
+        return await pluginCtx.rest(withProfile('/turn-origin?row_ids=' + encodeURIComponent(ids.join(',')), pf?.profile || callProfile))
+      } catch {
+        return null
+      }
+    },
     overlayState: (body, pf) => postOverlay('/overlay/state', body, pf?.profile || callProfile),
     overlayAnnotate: (body, pf) => postOverlay('/overlay/annotate', body, pf?.profile || callProfile),
     overlayAction: ({ profile: _modelProfile, ...body }, pf) => postOverlay('/overlay/action', body, pf?.profile || callProfile),
@@ -2566,7 +2574,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.2' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.3' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

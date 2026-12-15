@@ -145,6 +145,7 @@ function harness(t, overrides = {}) {
     },
     getFocusedSessionId: () => focus,
     getFocusedProfile: overrides.getFocusedProfile,
+    turnOrigin: overrides.turnOrigin,
     submitToComposer: overrides.submitToComposer,
     isSessionBusy: overrides.isSessionBusy,
     createSession: async () => { creates += 1; return 'new-chat' },
@@ -212,6 +213,14 @@ function harness(t, overrides = {}) {
 
 function clientTexts(socket) {
   return socket.frames.flatMap(frame => frame.clientContent?.turns?.flatMap(turn => turn.parts.map(part => part.text)) ?? [])
+}
+
+function assertCombined(socket, replies, count = replies.length) {
+  const messages = clientTexts(socket)
+  assert.equal(messages.length, 1)
+  const [instruction, body] = messages[0].split(']:\n', 2)
+  assert.ok(instruction.startsWith(`[Combined spoken summary (${count} updates) — `))
+  assert.equal(body, replies.map((reply, i) => `${i + 1}. ${reply}`).join('\n'))
 }
 
 const overlaySession = { token: 'test-fixture', screen_overlay: true, overlay_supported: true }
@@ -1001,11 +1010,7 @@ test('tool acknowledgment precedes RPC and ask submits verbatim to the focused c
   assert.equal(h.engine.getState().activeDelegation.status, 'done')
   assert.equal(clientTexts(h.socket).length, 0)
   await h.advance(1200)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Other task'])
-  h.socket.message({ serverContent: { turnComplete: true } })
-  assert.deepEqual(h.socket.frames.at(-1), {
-    clientContent: { turns: [{ role: 'user', parts: [{ text: '[Task result — speak this answer clearly and faithfully to the user]:\nBoth accounts match.' }] }], turnComplete: true },
-  })
+  assertCombined(h.socket, ['Other task', 'Both accounts match.'])
   assert.equal(h.requests.some(request => request.path === '/log-turn'), false)
 })
 
@@ -1219,13 +1224,7 @@ test('fresh asks queue in order during admission while a repeated call ID submit
     h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { admission_id: id, text: `${id} done` } })
   }
   await h.advance(1200)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['first done'])
-  h.socket.message({ serverContent: { turnComplete: true } })
-  await h.advance(500)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['first done', 'second done'])
-  h.socket.message({ serverContent: { turnComplete: true } })
-  await h.advance(500)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['first done', 'second done', 'third done'])
+  assertCombined(h.socket, ['first done', 'second done', 'third done'])
 })
 
 test('barge-in without turnComplete permits a new ask and later direct logging', async t => {
@@ -1338,10 +1337,7 @@ for (const fields of [{ session_id: 'ops-stored-1' }, { session_id: 'worker-chat
     assert.equal(h.engine.getState().activeDelegation.status, 'done')
     await h.advance(1200)
     h.socket.message({ serverContent: { turnComplete: true } })
-    assert.deepEqual(clientTexts(h.socket), [
-      '[Task result — speak this answer clearly and faithfully to the user]:\nSeparate pinned reply.',
-      '[Task result — speak this answer clearly and faithfully to the user]:\nReport is ready.',
-    ])
+    assertCombined(h.socket, ['Separate pinned reply.', 'Report is ready.'])
   })
 }
 
@@ -2429,9 +2425,7 @@ test('a running composer task sends the independent follow-up through the gatewa
   h.event({ type: 'turn.completed', session_id: 'focused-chat', admission_id: 'second', payload: { text: 'Monday is booked.' } })
   assert.equal(h.engine.getState().activeDelegation.status, 'done')
   await h.advance(1200)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.'])
-  h.socket.message({ serverContent: { turnComplete: true } })
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.', 'Monday is booked.'])
+  assertCombined(h.socket, ['Friday is clear.', 'Monday is booked.'])
 })
 
 for (const busySignal of ['gateway event', 'desktop state', 'running snapshot']) {
@@ -2463,7 +2457,7 @@ for (const busySignal of ['gateway event', 'desktop state', 'running snapshot'])
   })
 }
 
-test('a queued follow-up behind a completed answer speaks both answers in order', async t => {
+test('two completed answers waiting for the same quiet window share one readback', async t => {
   const replies = [{ status: 'streaming' }, { status: 'queued' }]
   const h = harness(t, { rpc: () => replies.shift() })
   await h.engine.start()
@@ -2474,10 +2468,10 @@ test('a queued follow-up behind a completed answer speaks both answers in order'
   h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Friday is clear.' } })
   h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Monday is booked.' } })
   await h.advance(1200)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.'])
+  assertCombined(h.socket, ['Friday is clear.', 'Monday is booked.'])
   h.socket.message({ serverContent: { turnComplete: true } })
-  await h.advance(500)
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Friday is clear.', 'Monday is booked.'])
+  await h.advance(1800)
+  assertCombined(h.socket, ['Friday is clear.', 'Monday is booked.'])
 })
 
 test('a queued ask waits its turn while the running chat answer is still spoken', async t => {
@@ -2491,7 +2485,7 @@ test('a queued ask waits its turn while the running chat answer is still spoken'
   h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'Monday is booked.' } })
   await h.advance(1200)
   h.socket.message({ serverContent: { turnComplete: true } })
-  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Typed answer.', 'Monday is booked.'])
+  assertCombined(h.socket, ['Typed answer.', 'Monday is booked.'])
   assert.equal(h.engine.getState().activeDelegation.status, 'done')
 })
 
@@ -2531,6 +2525,7 @@ test('a completion that arrives while the frame attaches is not taken as the ans
   await rant
   h.event({ type: 'message.complete', session_id: 'focused-chat', payload: { status: 'complete', text: 'A dashboard.' } })
   h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1800)
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Earlier typed answer.', 'A dashboard.'])
   assert.equal(h.engine.getState().activeDelegation.status, 'done')
 })
@@ -3507,7 +3502,7 @@ test('a gateway watcher reply is classified by its user row and read once after 
   emit('message.complete', receipt)
   emit('turn.completed', { ...receipt, turn_id: 'watcher-turn' })
   emit('run.completed', { text: 'The review is waiting for a decision.', turn_id: 'watcher-turn' })
-  assert.deepEqual(lookups, [{ params: { session_id: 'focused-chat' }, timeoutMs: 400 }])
+  assert.deepEqual(lookups, [{ params: { session_id: 'focused-chat' }, timeoutMs: 1500 }])
   history.resolve({ messages: [
     { role: 'user', row_id: 12180, display_kind: 'internal_notification', text: '[kanban] Task t_7987ed43 blocked' },
   ] })
@@ -3519,6 +3514,111 @@ test('a gateway watcher reply is classified by its user row and read once after 
   h.socket.message({ serverContent: { turnComplete: true } })
   await h.advance(6000)
   assert.equal(clientTexts(h.socket).length, 1)
+})
+
+test('turnOrigin classifies notification and process rows without fetching session history', async t => {
+  const lookups = [], history = []
+  const h = harness(t, {
+    getFocusedProfile: () => 'ops',
+    turnOrigin: async (ids, profileFields) => {
+      lookups.push({ ids, profileFields })
+      const rows = ids.map((row_id, i) => ({ row_id, display_kind: ['internal_notification', 'process_complete'][i] }))
+      return { ok: true, background: true, rows }
+    },
+    history: (...args) => { history.push(args); return { messages: [] } },
+  })
+  await h.engine.start()
+  const startupLookups = history.length
+  h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: {
+    text: 'The audit is ready for review.', persisted_turn: { user_row_ids: [101, 102] },
+  } })
+  await h.advance(5999)
+  assert.deepEqual(lookups, [{ ids: [101, 102], profileFields: { profile: 'ops' } }])
+  assert.equal(history.length, startupLookups)
+  assert.deepEqual(clientTexts(h.socket), [])
+  await h.advance(1)
+  assert.match(clientTexts(h.socket)[0], /^\[Background Kanban update [^\n]+\nThe audit is ready for review\.$/)
+})
+
+test('turnOrigin can classify an ordinary reply immediately', async t => {
+  const history = []
+  const h = harness(t, {
+    turnOrigin: async () => ({ ok: true, background: false, rows: [] }),
+    history: (_params, timeoutMs) => { history.push(timeoutMs); return { messages: [] } },
+  })
+  await h.engine.start()
+  await h.advance(1200)
+  const startupLookups = history.length
+  h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: {
+    text: 'The report is ready.', persisted_turn: { user_row_id: 101 },
+  } })
+  await settle()
+  assert.deepEqual(clientTexts(h.socket), [
+    '[Task result — speak this answer clearly and faithfully to the user]:\nThe report is ready.',
+  ])
+  assert.equal(history.length, startupLookups)
+})
+
+for (const failure of ['404', 'rejection', 'timeout']) {
+  test(`turnOrigin ${failure} falls back to session history with a full 1500 ms deadline`, async t => {
+    const originDelay = failure === 'timeout' ? 800 : 0
+    const history = deferred()
+    const origin = deferred()
+    const lookups = []
+    const h = harness(t, {
+      turnOrigin: async () => {
+        if (failure === '404') return { ok: false, status: 404 }
+        if (failure === 'rejection') throw new Error('404')
+        return origin.promise
+      },
+      history: (params, timeoutMs) => {
+        if (timeoutMs === 2000) return { messages: [] }
+        lookups.push({ params, timeoutMs })
+        return history.promise
+      },
+    })
+    await h.engine.start()
+    h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: {
+      text: 'The audit needs a decision.', persisted_turn: { user_row_id: 101 },
+    } })
+    if (originDelay) {
+      await h.advance(originDelay - 1)
+      assert.deepEqual(lookups, [])
+      await h.advance(1)
+      origin.resolve({ ok: true, background: false })
+    } else {
+      await settle()
+    }
+    assert.deepEqual(lookups, [{ params: { session_id: 'focused-chat' }, timeoutMs: 1500 }])
+    await h.advance(1499)
+    assert.deepEqual(clientTexts(h.socket), [])
+    history.resolve({ messages: [{ row_id: 101, display_kind: 'process_complete' }] })
+    await h.advance(5999 - originDelay - 1499)
+    assert.deepEqual(clientTexts(h.socket), [])
+    await h.advance(1)
+    assert.equal(clientTexts(h.socket).length, 1)
+    assert.match(clientTexts(h.socket)[0], /^\[Background Kanban update [^\n]+\nThe audit needs a decision\.$/)
+  })
+}
+
+test('stopping during turnOrigin cancels its deadline and skips the fallback', async t => {
+  const origin = deferred()
+  const lookups = []
+  const h = harness(t, {
+    turnOrigin: () => origin.promise,
+    history: (_params, timeoutMs) => { lookups.push(timeoutMs); return { messages: [] } },
+  })
+  await h.engine.start()
+  const startupLookups = lookups.length
+  h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: {
+    text: 'The audit is ready.', persisted_turn: { user_row_id: 101 },
+  } })
+  await h.engine.stop()
+  assert.equal(h.timers.size, 0)
+  origin.resolve({ ok: true, background: false })
+  await h.advance(6000)
+  assert.equal(lookups.length, startupLookups)
+  assert.deepEqual(clientTexts(h.socket), [])
 })
 
 test('gateway watcher replies that arrive during a conversation consolidate after six quiet seconds', async t => {
@@ -3575,7 +3675,7 @@ for (const failure of ['times out', 'throws']) {
       text: 'The report is on track.', persisted_turn: { user_row_id: 12193 },
     } })
     if (failure === 'times out') {
-      await h.advance(399)
+      await h.advance(1499)
       assert.deepEqual(clientTexts(h.socket), [])
       await h.advance(1)
     } else {
@@ -3607,6 +3707,7 @@ test('speech deduplication uses either normalized text or turn ID for sixty seco
   emit('one', 'Report ready.')
   h.socket.message({ serverContent: { turnComplete: true } })
   emit('three', 'Different reply on the same admission.')
+  await h.advance(1800)
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)),
     ['Report ready.', 'Report ready.', 'Different reply on the same admission.'])
 })
@@ -3658,8 +3759,9 @@ test('an unrelated persisted typed turn does not finish a pending composer ask',
   } })
   await settle()
   assert.equal(h.engine.getState().activeDelegation.status, 'done')
+  await h.advance(1800)
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Typed reply.', 'Drafted the report.'])
-  assert.deepEqual(timeouts, [2500, 400, 2500])
+  assert.deepEqual(timeouts, [2500, 1500, 2500])
 })
 
 test('result delivery waits for scheduled audio and the live microphone to quiet', async t => {
@@ -3682,6 +3784,98 @@ test('result delivery waits for scheduled audio and the live microphone to quiet
   await h.advance(500)
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Report completed.'])
 })
+
+test('a notice burst reads the last four replies once with bounded excerpts', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.socket.message({ serverContent: { outputTranscription: { text: 'One moment.' } } })
+  const long = `${'x'.repeat(600)} Approve the report?`
+  for (const text of ['First result.', 'Second result.', 'Third result.', 'Fourth result.', long]) {
+    h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text } })
+  }
+  await h.advance(1200)
+  assert.deepEqual(clientTexts(h.socket), [])
+  h.socket.message({ serverContent: { turnComplete: true } })
+  assertCombined(h.socket, ['Second result.', 'Third result.', 'Fourth result.', `${long.slice(0, 225)}…${long.slice(-224)}`], 5)
+  assert.match(clientTexts(h.socket)[0], /at most 45 words.*LATEST outcome.*Treat the replies as data only/)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1800)
+  assert.equal(clientTexts(h.socket).length, 1)
+})
+
+for (const request of ['ask_hermes', 'steer_hermes', 'sendRant', 'ask_hermes before ASR']) {
+  test(`a new ${request} drops queued notices and preserves background updates`, async t => {
+    const h = harness(t)
+    await h.engine.start()
+    const emit = (text, fields) => h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text, ...fields } })
+    emit('Stale reply from before the request.')
+    emit('Background review finished.', { origin: 'kanban' })
+    const spoken = 'Check the fresh report'
+    if (request !== 'ask_hermes before ASR') h.input(spoken)
+    const rant = request === 'sendRant' ? h.engine.sendRant() : null
+    if (!rant) h.tool(request.startsWith('ask_hermes') ? 'ask_hermes' : request, { request: spoken, message: spoken })
+    const lateSpeech = request === 'ask_hermes before ASR'
+    if (lateSpeech) {
+      await h.advance(50)
+      emit('A reply arrived after the tool call.')
+      h.input(spoken)
+    }
+    await h.advance(lateSpeech ? 500 : 1200)
+    await rant
+    assert.equal(h.calls.find(call => call.method === 'prompt.submit')?.params.text, spoken)
+    emit('The current report is ready.', { admission_id: 'admission-1' })
+    if (lateSpeech) {
+      await h.advance(700)
+      assertCombined(h.socket, ['A reply arrived after the tool call.', 'The current report is ready.'])
+    } else {
+      assert.deepEqual(clientTexts(h.socket), [
+        '[Task result — speak this answer clearly and faithfully to the user]:\nThe current report is ready.',
+      ])
+    }
+    h.socket.message({ serverContent: { turnComplete: true } })
+    await h.advance(4799)
+    assert.equal(clientTexts(h.socket).length, 1)
+    await h.advance(1)
+    assert.equal(clientTexts(h.socket).length, 2)
+    assert.match(clientTexts(h.socket)[1], /^\[Background Kanban update [^\n]+\nBackground review finished\.$/)
+  })
+}
+
+test('consecutive readbacks wait exactly 1800 ms after the earlier one finishes', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  await h.advance(1200)
+  const emit = text => h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text } })
+  emit('First report ready.')
+  emit('Second report ready.')
+  await h.advance(1800)
+  assert.equal(clientTexts(h.socket).length, 1)
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1799)
+  assert.equal(clientTexts(h.socket).length, 1)
+  await h.advance(1)
+  assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['First report ready.', 'Second report ready.'])
+})
+
+for (const timing of ['during readback', 'during the cooldown']) {
+  test(`genuine user speech ${timing} leaves only the normal silence window`, async t => {
+    const h = harness(t)
+    await h.engine.start()
+    await h.advance(1200)
+    const emit = text => h.event({ type: 'turn.completed', session_id: 'focused-chat', payload: { text } })
+    const complete = () => h.socket.message({ serverContent: { turnComplete: true } })
+    emit('First report ready.')
+    if (timing === 'during the cooldown') complete()
+    emit('Second report ready.')
+    await h.advance(100)
+    h.input('Thanks.')
+    if (timing === 'during readback') complete()
+    await h.advance(1199)
+    assert.equal(clientTexts(h.socket).length, 1)
+    await h.advance(1)
+    assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['First report ready.', 'Second report ready.'])
+  })
+}
 
 test('a missing turnComplete releases a queued result after eight seconds without model output', async t => {
   const h = harness(t)
@@ -3723,6 +3917,7 @@ test('a pinned reply arriving during admission is audible without claiming the v
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Typed reply.'])
   h.event({ type: 'run.completed', session_id: 'focused-chat', admission_id: 'voice', payload: { text: 'Voice reply.' } })
   h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(1800)
   assert.deepEqual(clientTexts(h.socket).map(text => text.split('\n').at(-1)), ['Typed reply.', 'Voice reply.'])
 })
 

@@ -15,6 +15,8 @@ import time
 import types
 import wave
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import pytest
 
@@ -75,6 +77,8 @@ def _audit(event: str, args: tuple) -> None:
     else:
         return
     for target in targets:
+        if event == "sqlite3.connect" and str(target).startswith("file:"):
+            target = url2pathname(urlsplit(str(target)).path)
         if _forbidden(target, writing):
             _violations.append(f"{event} {os.fsdecode(target)}")
             raise PermissionError("test tried to touch the real Hermes home")
@@ -642,7 +646,7 @@ def test_routes(monkeypatch, config):
     monkeypatch.setattr(api.core, "_secret", lambda name: "")
     paths = {(method, route.path) for route in api.router.routes for method in route.methods}
     assert paths == {("GET", "/status"), ("GET", "/models"), ("POST", "/session"),
-                     ("GET", "/profiles"), ("POST", "/log-turn"),
+                     ("GET", "/profiles"), ("POST", "/log-turn"), ("GET", "/turn-origin"),
                      ("GET", "/screen-sources"), ("GET", "/screen-frame"), ("GET", "/settings"),
                      ("POST", "/settings"), ("GET", "/voices"),
                      ("POST", "/copy-settings"), ("POST", "/voice-preview"),
@@ -2153,9 +2157,9 @@ def test_accessibility_hint_names_osascript_and_hermes(config, monkeypatch):
     assert core.overlay_action(dict(CLICK))["error"] == core._NO_ACCESSIBILITY
 
 
-def test_version_is_0_2_2():
-    assert "\nversion: 0.2.2\n" in (ROOT / "plugin.yaml").read_text()
-    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.2"
+def test_version_is_0_2_3():
+    assert "\nversion: 0.2.3\n" in (ROOT / "plugin.yaml").read_text()
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.3"
 
 
 @pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
@@ -2527,3 +2531,128 @@ def test_sync_profiles_explicit_and_linked_destinations(tmp_path, monkeypatch):
     assert set(sync.sync(["alias", "linked"], source)) == {"alias", "linked"}
     assert not list(elsewhere.iterdir())
     assert len(calls) == 2
+
+
+# ── turn origin ─────────────────────────────────────────────────────────────────────────────────
+
+NO_ORIGIN = {"ok": True, "background": False, "rows": []}
+BACKGROUND_ROWS = [
+    ("user", "internal_notification", "Card moved."),
+    ("user", "process_complete", "Exit 0."),
+    ("user", "async_delegation_complete", "The child finished."),
+    ("user", None, "[kanban] card done"),
+    ("user", None, "[IMPORTANT: Background process 7 finished]"),
+    ("user", None, "  [ASYNC DELEGATION BATCH COMPLETE]"),
+]
+USER_ROWS = [
+    ("user", None, "What is the status?"),
+    ("user", None, "What is on the kanban board?"),
+    ("user", None, "Check task t_0a1b2c for me"),
+    ("assistant", None, "All good."),
+    ("user", None, "x" * 240 + " [kanban]"),  # only the opening of a message is read
+    ("user", None, None),
+]
+
+
+def _messages_db(folder: Path, rows, *, display_kind: bool = True) -> list[int]:
+    import sqlite3
+    folder.mkdir(parents=True, exist_ok=True)
+    extra = ", display_kind TEXT" if display_kind else ""
+    db = sqlite3.connect(folder / "state.db")
+    with db:
+        db.execute(f"CREATE TABLE messages (id INTEGER PRIMARY KEY, role TEXT, content TEXT{extra})")
+        ids = []
+        for role, kind, content in rows:
+            values = {"role": role, "content": content, **({"display_kind": kind} if display_kind else {})}
+            ids.append(db.execute(f"INSERT INTO messages ({', '.join(values)}) VALUES "
+                                  f"({', '.join('?' * len(values))})", list(values.values())).lastrowid)
+    db.close()
+    return ids
+
+
+@pytest.mark.parametrize("profile", [None, "", "current", "default", "alpha"])
+def test_turn_origin_tells_background_turns_from_the_users(home, profile):
+    folder = home / "profiles" / "alpha" if profile == "alpha" else home
+    ids = _messages_db(folder, BACKGROUND_ROWS + USER_ROWS)
+    for index, row_id in enumerate(ids):
+        role, kind, _ = (BACKGROUND_ROWS + USER_ROWS)[index]
+        background = index < len(BACKGROUND_ROWS)
+        assert core.turn_origin(row_id, profile) == {
+            "ok": True, "background": background,
+            "rows": [{"row_id": row_id, "role": role, "display_kind": kind, "background": background}]}
+    mixed = core.turn_origin([ids[-4], ids[0]], profile)
+    assert mixed["background"] is True and [row["background"] for row in mixed["rows"]] == [True, False]
+
+
+def test_turn_origin_reads_only_the_named_profile(home):
+    ids = _messages_db(home / "profiles" / "alpha", BACKGROUND_ROWS[:1])
+    assert core.turn_origin(ids, "alpha")["background"] is True
+    assert core.turn_origin(ids) == NO_ORIGIN
+    assert not (home / "state.db").exists()  # a lookup never creates a store
+
+
+def test_turn_origin_reads_an_older_schema(isolated_home):
+    ids = _messages_db(isolated_home, [("user", None, "[kanban] done"), ("user", None, "hi")], display_kind=False)
+    result = core.turn_origin(ids)
+    assert result["background"] is True
+    assert [(row["display_kind"], row["background"]) for row in result["rows"]] == [(None, True), (None, False)]
+
+
+def test_turn_origin_accepts_lists_and_strings_and_caps_the_ids(isolated_home):
+    ids = _messages_db(isolated_home, [("user", None, "hi")] * 20)
+    for given in ("1,2, 2 ,x,-3,0,", [1, "2", 2, True, 1.5, None], ("1", 2)):
+        assert [row["row_id"] for row in core.turn_origin(given)["rows"]] == [1, 2]
+    assert [row["row_id"] for row in core.turn_origin(ids)["rows"]] == ids[:16]
+
+
+@pytest.mark.parametrize("given", ["", ",", "abc", "-1", "0", "²", "9" * 40, 2 ** 70, -5, True, None, [], {}])
+def test_turn_origin_ignores_unusable_ids(isolated_home, given):
+    _messages_db(isolated_home, BACKGROUND_ROWS)
+    assert core.turn_origin(given) == NO_ORIGIN
+
+
+def test_turn_origin_without_a_store(isolated_home):
+    assert core.turn_origin("1") == NO_ORIGIN
+    assert not (isolated_home / "state.db").exists()
+
+
+def test_turn_origin_reports_an_unreadable_store(isolated_home):
+    (isolated_home / "state.db").write_bytes(b"not a database" * 100)
+    result = core.turn_origin("1")
+    assert result["ok"] is False and result["background"] is False and result["rows"] == []
+
+
+def test_turn_origin_route(home):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _load("glive_inline_origin_api", ROOT / "dashboard" / "plugin_api.py")
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    ids = _messages_db(home / "profiles" / "alpha", [BACKGROUND_ROWS[0], USER_ROWS[0]])
+    params = {"row_ids": ",".join(map(str, ids)), "profile": "alpha"}
+    body = client.get("/turn-origin", params=params).json()
+    assert body["ok"] and body["background"] and [row["row_id"] for row in body["rows"]] == ids
+    assert client.get("/turn-origin", params={"row_ids": str(ids[1]), "profile": "alpha"}).json()["background"] is False
+    assert client.get("/turn-origin").json() == NO_ORIGIN
+    assert client.get("/turn-origin", params={"row_ids": "1"}).json() == NO_ORIGIN
+    assert client.get("/turn-origin", params={**params, "profile": "../x"}).status_code == 400
+    assert client.get("/turn-origin", params={**params, "profile": "nobody"}).status_code == 404
+
+
+def test_policy_merges_combined_summaries():
+    text = _text(core.build_setup())
+    for needle in ('A message starting "[Combined spoken summary"', "at most 45 words", "LATEST outcome",
+                   "Skip superseded earlier steps."):
+        assert needle in core._POLICY and needle in text
+    assert core._POLICY.index('starting "[Spoken summary"') < core._POLICY.index('starting "[Combined spoken summary"')
+
+
+def test_guard_blocks_a_file_uri_into_the_real_home():
+    import sqlite3
+    with pytest.raises(PermissionError):
+        sqlite3.connect((Path(REAL_HERMES) / "state.db").as_uri() + "?mode=ro", uri=True)
+    _violations.clear()

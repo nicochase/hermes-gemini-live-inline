@@ -87,6 +87,11 @@ async def log_turn(body: dict[str, Any], profile: Optional[str] = None) -> dict[
                        body.get("stored_session_id"))
 
 
+@router.get("/turn-origin")
+async def turn_origin(row_ids: str = "", profile: Optional[str] = None) -> dict[str, Any]:
+    return await _call(core.turn_origin, row_ids, profile)
+
+
 @router.get("/screen-sources")
 async def screen_sources() -> dict[str, Any]:
     return await _call(core.list_screen_sources)
