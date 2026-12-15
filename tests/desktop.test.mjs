@@ -199,7 +199,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.1/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.2/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')

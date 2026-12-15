@@ -55,11 +55,12 @@ const FAILED_CHAT_STATUS = new Set(['error', 'failed', 'cancelled', 'canceled', 
 const RAW_NOTIFICATION = /^\s*\[(?:brain alert|notification|system|IMPORTANT:\s*Background process\b[^\]]*|OUT-OF-BAND USER MESSAGE)\]/i
 const BACKGROUND_ORIGIN = /kanban|internal_notification|process_complete|async_delegation|delegation_complete|background_task|cron/i
 const BACKGROUND_TEXT = /\[kanban\]|\bkanban\b|\bt_[0-9a-f]{6,}\b/i
+const BACKGROUND_ORIGIN_TIMEOUT_MS = 400
 const BACKGROUND_SIGNAL_TTL_MS = 180000
 // A task result waits this long after the user's last transcribed words before it is read.
 const NOTICE_QUIET_MS = 1200
 const NOTICE_STALE_METER_MS = 20000
-const BACKGROUND_QUIET_MS = 2500
+const BACKGROUND_QUIET_MS = 6000
 // Lead before the first chunk of a reply, so a late second chunk does not leave a hole.
 const PLAYBACK_LEAD_S = 0.15
 const STALE_TURN_MS = 8000
@@ -607,6 +608,33 @@ function createInlineLiveEngine(deps) {
     return hasBackgroundOrigin(event) || BACKGROUND_TEXT.test(text)
   }
 
+  function isBackgroundHistoryRow(row) {
+    if (typeof row.display_kind === 'string' && BACKGROUND_ORIGIN.test(row.display_kind)) return true
+    const rowText = String(row.text ?? row.content ?? '')
+    return BACKGROUND_TEXT.test(rowText) || RAW_NOTIFICATION.test(rowText)
+  }
+
+  async function checkBackgroundOrigin(check, sessionId, userRowIds) {
+    let expire
+    const deadline = new Promise(resolve => { expire = () => resolve(null) })
+    const timer = setTimeoutImpl(expire, BACKGROUND_ORIGIN_TIMEOUT_MS)
+    check.cancel = () => {
+      clearTimeoutImpl(timer)
+      expire()
+    }
+    try {
+      const history = await Promise.race([
+        rpc('session.history', { session_id: sessionId }, BACKGROUND_ORIGIN_TIMEOUT_MS), deadline,
+      ])
+      return Array.isArray(history?.messages) && history.messages.some(row =>
+        row && userRowIds.includes(row.row_id ?? row.id) && isBackgroundHistoryRow(row))
+    } catch {
+      return false
+    } finally {
+      clearTimeoutImpl(timer)
+    }
+  }
+
   function completionText(payload, partial = '') {
     return [payload.message?.text, payload.message?.content, payload.assistant_text, payload.text, payload.output, partial]
       .find(value => typeof value === 'string' && value.trim()) || ''
@@ -626,7 +654,7 @@ function createInlineLiveEngine(deps) {
     return Boolean(left.text && left.text === right.text)
   }
 
-  function speakCompletion(run, event, text, { voice = false, pending = [], backgroundSignal = false } = {}) {
+  function speakCompletion(run, event, text, { voice = false, pending = [], backgroundSignal = false, checkedOrigin = false } = {}) {
     if (!run || live !== run || run.stopping || !text.trim() || failedCompletion(event) || nonReply(event, text)) return
     const { turn, text: normalized } = completionKey(event, text)
     const recent = run.recentCompletions
@@ -636,14 +664,36 @@ function createInlineLiveEngine(deps) {
     // not extend the original window or bind speech to a reused admission.
     const keys = [`text:${normalized}`]
     if (turn != null && turn !== '') keys.push(`turn:${turn}`)
-    const prior = keys.find(key => recent.has(key))
+    const checks = run.pendingOriginChecks
+    const inFlight = [...checks].find(check => keys.some(key => check.keys.has(key)))
+    // Echoes may add a turn ID while the first completion is still being classified.
+    if (inFlight) for (const key of keys) inFlight.keys.add(key)
+    const aliases = inFlight ? [...inFlight.keys] : keys
+    const prior = aliases.find(key => recent.has(key))
     const background = !prior && !voice && (backgroundSignal || isBackgroundUpdate(event, text))
-    if (background && pending.length) {
-      // Admission or persisted-row verification can still claim this as a voice answer.
-      void Promise.allSettled(pending).then(() => speakCompletion(run, event, text, { backgroundSignal }))
-      return
+    if (!prior && !voice && !checkedOrigin) {
+      if (inFlight) return
+      const userRowIds = background ? [] : eventUserRows(event)
+      const sessionId = userRowIds.length && typeof rpc === 'function' ? event.session_id || callSession(run) : null
+      if (sessionId || (pending.length && (background || userRowIds.length))) {
+        const check = { keys: new Set(keys) }
+        checks.add(check)
+        void (async () => {
+          try {
+            // Give admission and persisted-row verification a chance to claim the voice reply.
+            if (pending.length) await Promise.allSettled(pending)
+            if (run.stopping || live !== run) return
+            const claimed = [...check.keys].some(key => recent.has(key))
+            const backgroundRow = !claimed && sessionId && await checkBackgroundOrigin(check, sessionId, userRowIds)
+            speakCompletion(run, event, text, { backgroundSignal: backgroundSignal || Boolean(backgroundRow), checkedOrigin: true })
+          } finally {
+            checks.delete(check)
+          }
+        })()
+        return
+      }
     }
-    for (const key of keys) if (!recent.has(key)) recent.set(key, prior ? recent.get(prior) : now)
+    for (const key of aliases) if (!recent.has(key)) recent.set(key, prior ? recent.get(prior) : now)
     if (prior) return
     if (background) queueBackgroundUpdate(text)
     else taskResult(text)
@@ -2413,7 +2463,8 @@ function createInlineLiveEngine(deps) {
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
       annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false, pauseOnMouseMove: false,
-      recentCompletions: new Map(), recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
+      recentCompletions: new Map(), pendingOriginChecks: new Set(),
+      recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
       voice: voice || undefined,
       proactivePref: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
       rantLock: opts.rantLock === undefined ? undefined : Boolean(opts.rantLock),
@@ -2485,6 +2536,7 @@ function createInlineLiveEngine(deps) {
     stopVideo()
     publish({ desktopControl: false, pauseOnMouseMove: false, controlPaused: false, pendingApproval: null })
     run.skipHistory?.()
+    for (const check of run.pendingOriginChecks) check.cancel?.()
     run.finishInputSettle?.()
     clearTimeoutImpl(deliverTimer)
     deliverTimer = null
@@ -5096,7 +5148,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.1' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.2' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

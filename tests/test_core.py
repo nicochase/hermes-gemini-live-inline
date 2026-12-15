@@ -2153,9 +2153,9 @@ def test_accessibility_hint_names_osascript_and_hermes(config, monkeypatch):
     assert core.overlay_action(dict(CLICK))["error"] == core._NO_ACCESSIBILITY
 
 
-def test_version_is_0_2_1():
-    assert "\nversion: 0.2.1\n" in (ROOT / "plugin.yaml").read_text()
-    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.1"
+def test_version_is_0_2_2():
+    assert "\nversion: 0.2.2\n" in (ROOT / "plugin.yaml").read_text()
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.2"
 
 
 @pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
