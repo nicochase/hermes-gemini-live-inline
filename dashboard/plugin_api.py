@@ -104,6 +104,26 @@ async def screen_frame(source: Optional[str] = None, max_width: Optional[int] = 
     return await _call(core.capture_screen_frame, source, max_width, quality)
 
 
+@router.post("/overlay/state")
+async def overlay_state(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
+    return await _call(core.overlay_state, body, body.get("profile") or profile)
+
+
+@router.post("/overlay/annotate")
+async def overlay_annotate(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
+    return await _call(core.overlay_annotate, body, body.get("profile") or profile)
+
+
+@router.post("/overlay/clear")
+async def overlay_clear() -> dict[str, Any]:
+    return await _call(core.overlay_clear)
+
+
+@router.post("/overlay/stop")
+async def overlay_stop() -> dict[str, Any]:
+    return await _call(core.overlay_stop)
+
+
 @router.get("/settings")
 async def get_settings(profile: Optional[str] = None) -> dict[str, Any]:
     return await _call(core.settings_view, profile)

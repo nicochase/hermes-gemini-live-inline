@@ -156,6 +156,11 @@ function harness(t, overrides = {}) {
     notify: note => notices.push(note),
     onState: overrides.onState,
     onStopped: overrides.onStopped,
+    overlayState: overrides.overlayState,
+    overlayAnnotate: overrides.overlayAnnotate,
+    overlayClear: overrides.overlayClear,
+    overlayStop: overrides.overlayStop,
+    getBotName: overrides.getBotName,
     navigatorImpl: overrides.navigatorImpl ?? { mediaDevices: { getUserMedia: async options => {
       mediaOptions.push(options)
       return { getTracks: () => tracks }
@@ -206,6 +211,341 @@ function harness(t, overrides = {}) {
 
 function clientTexts(socket) {
   return socket.frames.flatMap(frame => frame.clientContent?.turns?.flatMap(turn => turn.parts.map(part => part.text)) ?? [])
+}
+
+const overlaySession = { token: 'test-fixture', screen_overlay: true, overlay_supported: true }
+const drawingItems = [{ kind: 'arrow', from: [200, 300], to: [400, 500] }]
+
+function toolResponses(socket) {
+  return socket.frames.flatMap(frame => frame.toolResponse?.functionResponses ?? [])
+}
+
+for (const delegationMode of ['engine_first', 'balanced']) {
+  test(`a screen-pointing turn stays local in ${delegationMode} mode`, async t => {
+    const drawing = deferred()
+    const annotations = []
+    const composer = []
+    const h = harness(t, {
+      rest: path => path === '/session' ? { ...overlaySession, delegation_mode: delegationMode } : undefined,
+      getFocusedProfile: () => 'assistant',
+      submitToComposer: (...args) => { composer.push(args); return true },
+      overlayAnnotate: (...args) => { annotations.push(args); return drawing.promise },
+    })
+    await h.engine.start()
+    h.input('Which button do I click?')
+    h.tool('annotate_screen', { items: drawingItems }, 'point')
+    h.socket.message({ serverContent: { outputTranscription: { text: "I'll take care of it." }, turnComplete: true } })
+    await h.advance(450)
+    assert.deepEqual(annotations, [[{ items: drawingItems, replace: true, source: 'display:1' }, { profile: 'assistant' }]])
+    assert.deepEqual(toolResponses(h.socket), [])
+    drawing.resolve({ ok: true, count: 2, drawn: 1 })
+    await settle()
+    assert.equal(h.engine.getState().annotationCount, 2)
+    assert.deepEqual(toolResponses(h.socket), [{ id: 'point', name: 'annotate_screen', response: { status: 'drawn', count: 2, drawn: 1 } }])
+    assert.deepEqual(clientTexts(h.socket), [])
+    assert.deepEqual(h.calls, [])
+    assert.deepEqual(composer, [])
+    assert.equal(h.creates, 0)
+    assert.equal(h.engine.getState().activeDelegation, null)
+    assert.equal(h.engine.getState().rantBuffer, '')
+    assert.equal(h.requests.some(request => request.path === '/log-turn'), false)
+
+    h.input('Summarize my saved report.')
+    h.tool('ask_hermes', { request: 'Summarize the report' }, 'next-turn')
+    await h.advance(450)
+    assert.deepEqual(composer, [['focused-chat', 'Summarize my saved report.']])
+  })
+}
+
+test('a mixed drawing and Hermes tool batch runs each call on its own path', async t => {
+  const annotations = []
+  const composer = []
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    submitToComposer: (...args) => { composer.push(args); return true },
+    overlayAnnotate: async body => { annotations.push(body); return { ok: true, count: 1, drawn: 1 } },
+  })
+  await h.engine.start()
+  await h.engine.setScreenSource({ id: 'window:42' })
+  h.input('Mark this button and summarize the report.')
+  h.socket.message({ toolCall: { functionCalls: [
+    { id: 'point', name: 'annotate_screen', args: { items: drawingItems, replace: false } },
+    { id: 'report', name: 'ask_hermes', args: { request: 'Summarize the report' } },
+  ] } })
+  await h.advance(450)
+  assert.deepEqual(annotations, [{ items: drawingItems, replace: false, source: 'window:42' }])
+  assert.deepEqual(composer, [['focused-chat', 'Mark this button and summarize the report.']])
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(toolResponses(h.socket).map(({ id, response }) => [id, response.status]), [
+    ['report', 'pending'], ['point', 'drawn'],
+  ])
+})
+
+test('interrupting a drawing turn hands off only the new spoken request', async t => {
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    overlayAnnotate: async () => ({ ok: true, count: 1, drawn: 1 }),
+  })
+  await h.engine.start()
+  h.input('Which button do I click?')
+  h.tool('annotate_screen', { items: drawingItems })
+  h.socket.message({ serverContent: { interrupted: true, inputTranscription: { text: 'Check the sales report.' } } })
+  await h.advance(1200)
+  assert.deepEqual(h.calls.map(({ method, params }) => [method, params.text]), [
+    ['prompt.submit', 'Check the sales report.'],
+  ])
+})
+
+test('clear_annotations clears the count and responds without a Hermes task', async t => {
+  let clears = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    overlayAnnotate: async () => ({ ok: true, count: 3, drawn: 3 }),
+    overlayClear: async () => { clears += 1; return { ok: true, count: 0 } },
+  })
+  await h.engine.start()
+  h.tool('annotate_screen', { items: drawingItems })
+  await settle()
+  assert.equal(h.engine.getState().annotationCount, 3)
+  h.input('Clear all the drawings.')
+  h.tool('clear_annotations', {}, 'clear')
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await h.advance(450)
+  assert.equal(clears, 1)
+  assert.equal(h.engine.getState().annotationCount, 0)
+  assert.deepEqual(toolResponses(h.socket).at(-1), { id: 'clear', name: 'clear_annotations', response: { status: 'cleared', count: 0 } })
+  assert.deepEqual(h.calls, [])
+})
+
+test('drawing errors are returned to Gemini and leave the call running', async t => {
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    overlayAnnotate: async () => ({ ok: false, error: 'Select a display' }),
+    overlayClear: async () => { throw new Error('Could not reach the overlay') },
+  })
+  await h.engine.start()
+  h.tool('annotate_screen', { items: drawingItems }, 'point')
+  h.tool('clear_annotations', {}, 'clear')
+  await settle()
+  assert.deepEqual(toolResponses(h.socket), [
+    { id: 'point', name: 'annotate_screen', response: { error: 'Select a display' } },
+    { id: 'clear', name: 'clear_annotations', response: { error: 'Could not reach the overlay' } },
+  ])
+  assert.equal(h.engine.getState().phase, 'listening')
+  assert.deepEqual(h.calls, [])
+})
+
+for (const session of [{ screen_overlay: false, overlay_supported: true }, { overlay_supported: false }, {}]) {
+  test(`drawing and heartbeat are unavailable with session settings ${JSON.stringify(session)}`, async t => {
+    const h = harness(t, {
+      rest: path => path === '/session' ? { token: 'test-fixture', ...session } : undefined,
+      overlayAnnotate: () => assert.fail('Unavailable overlay drew an annotation'),
+      overlayState: () => assert.fail('Unavailable overlay sent a heartbeat'),
+    })
+    assert.equal(h.engine.getState().screenOverlay, true)
+    await h.engine.start()
+    h.input('Which button do I click?')
+    h.tool('annotate_screen', { items: drawingItems }, 'point')
+    h.socket.message({ serverContent: { turnComplete: true } })
+    await h.advance(3000)
+    assert.equal(h.engine.getState().screenOverlay, false)
+    assert.equal([...h.timers.values()].some(timer => timer.interval && timer.delay === 1500), false)
+    assert.deepEqual(toolResponses(h.socket), [{ id: 'point', name: 'annotate_screen', response: { error: 'Screen overlay is unavailable' } }])
+    assert.deepEqual(h.calls, [])
+  })
+}
+
+for (const [kind, unavailable] of [
+  ['unsupported', () => ({ supported: false })],
+  ['missing route', () => { throw new Error('HTTP 404') }],
+  ['missing status', () => { throw Object.assign(new Error('Unavailable'), { status: 404 }) }],
+]) {
+  test(`a ${kind} overlay stops polling without interrupting the call`, async t => {
+    let requests = 0
+    const h = harness(t, {
+      rest: path => path === '/session' ? overlaySession : undefined,
+      overlayState: async () => { requests++; return unavailable() },
+      overlayStop: () => { requests++ },
+    })
+    await h.engine.start()
+    await settle()
+    h.engine.toggleMute()
+    await h.advance(4500)
+    h.socket.onclose()
+    await settle()
+    assert.equal(h.engine.getState().active, true)
+    assert.equal(h.engine.getState().screenOverlay, false)
+    assert.equal(h.engine.getState().muted, true)
+    assert.deepEqual(h.notices, [])
+    await h.engine.stop()
+    assert.equal(requests, 1)
+  })
+}
+
+test('a temporary overlay failure retries and video mode changes refresh sharing', async t => {
+  const syncs = []
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    overlayState: async body => {
+      syncs.push(body)
+      if (syncs.length === 1) throw new Error('Network timeout')
+      return { ok: true, count: 0, actions: [] }
+    },
+  })
+  await h.engine.start()
+  await h.advance(1500)
+  assert.equal(syncs.length, 2)
+  await h.engine.setVideoMode('screen')
+  assert.equal(syncs.at(-1).sharing, true)
+  await h.engine.setVideoMode('off')
+  assert.equal(syncs.at(-1).sharing, false)
+  assert.deepEqual(h.notices, [])
+})
+
+test('the notch receives call state changes and dispatches heartbeat actions', async t => {
+  const syncs = []
+  const actions = []
+  let clears = 0
+  let stops = 0
+  let count = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    getFocusedProfile: () => 'assistant',
+    getBotName: () => 'Demo Assistant',
+    overlayState: async (body, profile) => {
+      syncs.push({ body, profile })
+      return { ok: true, supported: true, running: true, count, actions: actions.splice(0) }
+    },
+    overlayAnnotate: async () => ({ ok: true, count: count = 2, drawn: 2 }),
+    overlayClear: async () => { clears += 1; count = 0; return { ok: true, count } },
+    overlayStop: async () => { stops += 1 },
+  })
+  await h.engine.start()
+  assert.deepEqual(syncs, [{ body: {
+    active: true, bot_name: 'Demo Assistant', phase: 'listening', muted: false,
+    source: 'display:1', sharing: false, show_notch: true,
+  }, profile: { profile: 'assistant' } }])
+  h.socket.onclose()
+  await settle()
+  assert.ok(syncs.some(({ body }) => body.phase === 'connecting'))
+  assert.equal(syncs.at(-1).body.phase, 'listening')
+  await h.engine.setScreenSource({ id: 'window:42' })
+  assert.equal(syncs.at(-1).body.source, 'window:42')
+  assert.equal(syncs.at(-1).body.sharing, true)
+  h.socket.message({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AAAAAA==' } }] } } })
+  assert.equal(syncs.at(-1).body.phase, 'speaking')
+  await settle()
+  h.input('Review the report.')
+  h.tool('ask_hermes', { request: 'Review the report' })
+  await h.advance(450)
+  assert.equal(syncs.at(-1).body.phase, 'working')
+  h.tool('annotate_screen', { items: drawingItems })
+  await settle()
+  actions.push('toggle_mute')
+  await h.advance(1049)
+  assert.equal(h.engine.getState().muted, false)
+  await h.advance(1)
+  assert.equal(h.engine.getState().muted, true)
+  assert.equal(syncs.at(-1).body.phase, 'muted')
+  assert.equal(syncs.at(-1).body.muted, true)
+  assert.equal(h.engine.getState().annotationCount, 2)
+  actions.push('clear_annotations')
+  await h.advance(1500)
+  assert.equal(clears, 1)
+  assert.equal(h.engine.getState().annotationCount, 0)
+  actions.push('stop_call')
+  await h.advance(1500)
+  assert.equal(h.engine.getState().active, false)
+  assert.equal(stops, 1)
+  const total = syncs.length
+  await h.advance(3000)
+  assert.equal(syncs.length, total)
+})
+
+test('a slow heartbeat coalesces state changes and preserves newer drawing counts', async t => {
+  const heartbeat = deferred()
+  const syncs = []
+  const h = harness(t, {
+    rest: path => path === '/session' ? overlaySession : undefined,
+    overlayState: body => {
+      syncs.push(body)
+      return syncs.length === 1 ? heartbeat.promise : { ok: true, count: 2, actions: [] }
+    },
+    overlayAnnotate: async () => ({ ok: true, count: 2, drawn: 2 }),
+  })
+  await h.engine.start()
+  await h.engine.setScreenSource({ id: 'display:2' })
+  h.engine.toggleMute()
+  h.tool('annotate_screen', { items: drawingItems })
+  await h.advance(4500)
+  assert.equal(syncs.length, 1)
+  assert.equal(h.engine.getState().annotationCount, 2)
+  heartbeat.resolve({ ok: true, count: 0, actions: ['clear_annotations'] })
+  await settle()
+  assert.equal(syncs.length, 2)
+  assert.equal(syncs[1].source, 'display:2')
+  assert.equal(syncs[1].phase, 'muted')
+  assert.equal(h.engine.getState().annotationCount, 2)
+})
+
+test('reconnecting applies the overlay setting returned by the new session', async t => {
+  let enabled = true
+  let syncs = 0
+  let stops = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? { ...overlaySession, screen_overlay: enabled } : undefined,
+    overlayState: async () => { syncs += 1; return { ok: true, count: 0, actions: [] } },
+    overlayStop: async () => { stops += 1 },
+  })
+  await h.engine.start()
+  assert.equal(syncs, 1)
+  enabled = false
+  h.socket.onclose()
+  await settle()
+  const disabledAt = syncs
+  await h.advance(3000)
+  assert.equal(h.engine.getState().screenOverlay, false)
+  assert.equal(syncs, disabledAt)
+  assert.equal(stops, 1)
+  enabled = true
+  h.socket.onclose()
+  await settle()
+  assert.equal(h.engine.getState().screenOverlay, true)
+  assert.equal(syncs, disabledAt + 1)
+})
+
+for (const shutdown of ['stop', 'dispose']) {
+  test(`${shutdown} clears the overlay heartbeat and ignores late overlay responses`, async t => {
+    const heartbeat = deferred()
+    const drawing = deferred()
+    const syncs = []
+    let stops = 0
+    const h = harness(t, {
+      rest: path => path === '/session' ? overlaySession : undefined,
+      overlayState: body => { syncs.push(body); return heartbeat.promise },
+      overlayAnnotate: ({ replace }) => replace ? { ok: true, count: 2, drawn: 2 } : drawing.promise,
+      overlayStop: async () => { stops += 1; throw new Error('Overlay already stopped') },
+    })
+    await h.engine.start()
+    h.tool('annotate_screen', { items: drawingItems }, 'first')
+    h.tool('annotate_screen', { items: drawingItems, replace: false }, 'second')
+    await settle()
+    assert.equal(h.engine.getState().annotationCount, 2)
+    h.engine.toggleMute()
+    await h.advance(4500)
+    assert.equal(syncs.length, 1)
+    await h.engine[shutdown]()
+    assert.equal(h.engine.getState().annotationCount, 0)
+    assert.equal(stops, 1)
+    assert.equal([...h.timers.values()].some(timer => timer.interval && timer.delay === 1500), false)
+    heartbeat.resolve({ ok: true, count: 4, actions: ['toggle_mute'] })
+    drawing.resolve({ ok: true, count: 3, drawn: 1 })
+    await h.advance(3000)
+    assert.equal(syncs.length, 1)
+    assert.equal(h.engine.getState().muted, true)
+    assert.equal(h.engine.getState().annotationCount, 0)
+    assert.deepEqual(toolResponses(h.socket).map(({ id }) => id), ['first'])
+  })
 }
 
 function mockVideoDocument(t, { video = {}, canvas = {} } = {}) {

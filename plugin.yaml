@@ -1,5 +1,5 @@
 name: gemini-live-inline
-version: 0.1.5
+version: 0.1.6
 manifest_version: 2
 api_version: 1
 description: "Inline Gemini Live voice and vision for Hermes: talk in the open chat, share screen or camera, delegate work to your agent. Bring your own Gemini API key."
@@ -35,6 +35,11 @@ config_schema:
     default: true
     label: "Proactive video"
     description: "Let the voice speak up when something relevant appears on your screen or camera."
+  screen_overlay:
+    type: bool
+    default: true
+    label: "Screen notch & drawing"
+    description: "Show floating call notch and let Gemini draw arrows, highlights, and labels on your shared screen (macOS)."
   thinking_level:
     type: str
     default: minimal

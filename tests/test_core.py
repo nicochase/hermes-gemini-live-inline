@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
 import types
@@ -33,6 +34,7 @@ if HERMES_AGENT.is_dir() and str(HERMES_AGENT) not in sys.path:
 core = _load("hermes_gemini_live_inline_core", ROOT / "core.py")
 _REAL_READ_CONFIG, _REAL_SECRET = core._read_config, core._secret
 _REAL_PREVIEW_ASSETS = core._PREVIEW_ASSETS_DIR
+_REAL_ENSURE_OVERLAY = core._ensure_overlay_binary
 
 FAKE_KEY = "AIza" + "x" * 35
 FAKE_AQ = "AQ." + "Ab8_" * 10
@@ -117,6 +119,17 @@ def config(monkeypatch):
     return cfg
 
 
+@pytest.fixture(autouse=True)
+def no_real_overlay(monkeypatch, tmp_path):
+    """No test can compile or open the real overlay: its paths lead nowhere and each gets a new manager."""
+    monkeypatch.setattr(core, "_OVERLAY_SCRIPT", tmp_path / "overlay" / "screen_overlay.swift")
+    monkeypatch.setattr(core, "_OVERLAY_BINARY", tmp_path / "overlay" / "bin" / "screen-overlay")
+    monkeypatch.setattr(core, "_overlay_failed_build", None)
+    monkeypatch.setattr(core, "_overlay", core.OverlayManager())
+    yield
+    core._overlay.stop()
+
+
 def _settings_in(cfg: dict, **values) -> None:
     cfg["plugins"] = {"entries": {core.PLUGIN_ID: {"settings": values}}}
 
@@ -151,7 +164,7 @@ def test_default_setup():
 
 
 def test_three_non_blocking_tools_and_search():
-    tools = core.build_setup()["tools"]
+    tools = core.build_setup(screen_overlay=False)["tools"]
     declarations = tools[0]["functionDeclarations"]
     assert [d["name"] for d in declarations] == ["ask_hermes", "steer_hermes", "cancel_hermes"]
     assert all(d["behavior"] == "NON_BLOCKING" for d in declarations)
@@ -316,7 +329,7 @@ def test_create_session_mints_single_use_token(monkeypatch):
     session = core.create_session({"proactive_video": True, "rant_lock": True, "thinking_level": "low",
                                    "resume_handle": "handle-12345"})
     assert set(session) == {"token", "ws_url", "expires_at", "resumed", "rant_lock",
-                            "proactive_video_pref", *core.DEFAULT_SETTINGS}
+                            "proactive_video_pref", "overlay_supported", *core.DEFAULT_SETTINGS}
     assert session["rant_lock"] and session["resumed"] and session["thinking_level"] == "low"
     assert sent["url"] == core.TOKEN_URL
     body = sent["body"]
@@ -629,7 +642,9 @@ def test_routes(monkeypatch, config):
                      ("GET", "/profiles"), ("POST", "/log-turn"),
                      ("GET", "/screen-sources"), ("GET", "/screen-frame"), ("GET", "/settings"),
                      ("POST", "/settings"), ("GET", "/voices"),
-                     ("POST", "/copy-settings"), ("POST", "/voice-preview")}
+                     ("POST", "/copy-settings"), ("POST", "/voice-preview"),
+                     ("POST", "/overlay/state"), ("POST", "/overlay/annotate"),
+                     ("POST", "/overlay/clear"), ("POST", "/overlay/stop")}
     app = FastAPI()
     app.include_router(api.router)
     client = TestClient(app)
@@ -947,7 +962,7 @@ def test_profile_routes(home):
 
 
 def test_session_identity_belongs_to_the_called_profile(home, monkeypatch, profile_secrets):
-    (home / "profile.yaml").write_text("display_name: Main Desk\n")
+    (home / "profile.yaml").write_text("display_name: Main Assistant\n")
     (home / "SOUL.md").write_text("Main soul.")
     alpha = home / "profiles" / "alpha"
     (alpha / "SOUL.md").write_text("Alpha soul.")
@@ -958,13 +973,13 @@ def test_session_identity_belongs_to_the_called_profile(home, monkeypatch, profi
     core.create_session({"profile": "alpha"})
     text = _text(sent[-1]["bidiGenerateContentSetup"])
     assert text.startswith("You are alpha,") and "Alpha soul." in text  # unnamed: the folder name
-    assert "Main Desk" not in text and "Main soul." not in text
+    assert "Main Assistant" not in text and "Main soul." not in text
     (alpha / "profile.yaml").write_text("display_name: Alpha Bot\n")
     core.create_session({"profile": "alpha"})
     assert _text(sent[-1]["bidiGenerateContentSetup"]).startswith("You are Alpha Bot,")
     core.create_session({"profile": "default"})
     text = _text(sent[-1]["bidiGenerateContentSetup"])
-    assert text.startswith("You are Main Desk,") and "Main soul." in text and "Alpha soul." not in text
+    assert text.startswith("You are Main Assistant,") and "Main soul." in text and "Alpha soul." not in text
 
 
 # ── full per-profile settings ───────────────────────────────────────────────────────────────────
@@ -1062,7 +1077,8 @@ def test_visual_context_is_omitted_without_shared_video():
     for text in described:
         assert ("Only include when screen or webcam is actively shared and visually relevant; omit this "
                 "field when no video is shared (never pass 'None' or 'N/A').") in text
-    assert all("visual_context" not in d["parameters"]["required"] for d in declarations if "parameters" in d)
+    assert all("visual_context" not in d["parameters"].get("required", [])
+               for d in declarations if "parameters" in d)
     assert "With no video shared, leave the field out." in _text(core.build_setup())
 
 
@@ -1490,7 +1506,7 @@ def _profile_tree(root: Path) -> Path:
     (profiles / "a-file").write_text("")
     (profiles / ".deleted").mkdir()
     (profiles / ".deleted" / "gone").write_text("deleted\n")
-    (root / "profile.yaml").write_text('display_name: "  Main desk  "\n')
+    (root / "profile.yaml").write_text('display_name: "  Main assistant  "\n')
     (profiles / "beta" / "profile.yaml").write_text("ui_meta:\n  hermes-bots:\n    title: Night shift\n")
     (profiles / "delta" / "profile.yaml").write_text("display_name: [unclosed\n")
     return profiles
@@ -1500,7 +1516,7 @@ def test_profile_listing_and_labels(monkeypatch, isolated_home):
     profiles = _profile_tree(isolated_home)
     monkeypatch.setitem(sys.modules, "hermes_cli.profiles", None)  # nothing private is needed
     assert core._profile_names(isolated_home) == ["default", "alpha", "beta", "delta", "gamma"]
-    assert core._profile_label(isolated_home) == "Main desk"
+    assert core._profile_label(isolated_home) == "Main assistant"
     assert core._profile_label(profiles / "beta") == "Night shift"
     assert core._profile_label(profiles / "alpha") == core._profile_label(profiles / "delta") == ""
     assert core._bot_name(profiles / "beta") == "Night shift"
@@ -1562,6 +1578,441 @@ def test_new_routes(home, monkeypatch, caplog, profile_secrets):
     client.get("/screen-frame", params={"profile": "alpha"})
     client.get("/screen-frame", params={"profile": "alpha", "quality": 90})
     assert frames == [(None, 800, 50), (None, 800, 90)]
+
+
+# ── screen overlay ──────────────────────────────────────────────────────────────────────────────
+
+class _Lines:
+    """A helper's stdout. ``emit`` returns once the reader thread has handled every line."""
+
+    def __init__(self):
+        self.queue: queue.Queue = queue.Queue()
+
+    def __iter__(self):
+        while True:
+            line = self.queue.get()
+            if line is None:
+                self.queue.task_done()
+                return
+            yield line
+            self.queue.task_done()
+
+    def emit(self, *events):
+        for event in events:
+            self.queue.put(event if isinstance(event, str) else json.dumps(event) + "\n")
+        self.queue.join()
+
+
+class _Helper:
+    """Stands in for the Popen of the Swift helper; no window is ever opened."""
+
+    def __init__(self, command, hang=False, **kwargs):
+        self.command, self.kwargs, self.hang = command, kwargs, hang
+        self.stdout, self.stdin = _Lines(), self
+        self.sent: list[dict] = []
+        self.calls: list[str] = []
+        self.code = None
+        self.broken = self.closed = False
+
+    def write(self, line):
+        if self.broken:
+            raise BrokenPipeError
+        assert line.endswith("\n") and line.count("\n") == 1
+        self.sent.append(json.loads(line))
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def exit(self, code=0):
+        self.code = code
+        self.stdout.queue.put(None)
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout=None):
+        if self.hang:
+            raise subprocess.TimeoutExpired("screen-overlay", timeout)
+        if self.code is None:
+            self.exit()
+        return self.code
+
+    def terminate(self):
+        self.calls.append("terminate")
+        if not self.hang:
+            self.exit(-15)
+
+    def kill(self):
+        self.calls.append("kill")
+        self.hang = False
+        self.exit(-9)
+
+
+def _fake_helper(monkeypatch, module=core, **options) -> list:
+    spawned: list[_Helper] = []
+
+    def popen(command, **kwargs):
+        spawned.append(_Helper(command, **options, **kwargs))
+        return spawned[-1]
+
+    monkeypatch.setattr(module.sys, "platform", "darwin")
+    monkeypatch.setattr(module, "_ensure_overlay_binary", lambda: ["fake-overlay"])
+    monkeypatch.setattr(module.subprocess, "Popen", popen)
+    return spawned
+
+
+def test_screen_overlay_setting_defaults_on_and_saves(config, monkeypatch):
+    assert core.DEFAULT_SETTINGS["screen_overlay"] is True and core.load_settings()["screen_overlay"] is True
+
+    def write(key, value):
+        _settings_in(config, **{key: value})
+
+    monkeypatch.setattr(core, "_write_setting", write)
+    result = core.save_settings({"screen_overlay": "off"})
+    assert result["ok"] and result["settings"]["screen_overlay"] is False
+    assert core.load_settings()["screen_overlay"] is False
+    assert core.settings_view()["settings"]["screen_overlay"] is False
+
+
+@pytest.mark.parametrize("platform,supported", [("darwin", True), ("linux", False), ("win32", False)])
+def test_overlay_support_reaches_status_and_session(monkeypatch, platform, supported):
+    monkeypatch.setattr(core.sys, "platform", platform)
+    monkeypatch.setattr(core, "screen_access", lambda: None)
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_google_request", lambda url, key, body=None: {"name": "auth_tokens/fake"})
+    for view in (core.status(), core.create_session({})):
+        assert view["overlay_supported"] is supported
+    assert core.status()["settings"]["screen_overlay"] is True
+    assert core.create_session({})["screen_overlay"] is True
+
+
+@pytest.mark.parametrize("platform,enabled", [("darwin", True), ("darwin", False),
+                                              ("linux", True), ("win32", True)])
+def test_overlay_tools_and_policy_only_when_enabled_on_macos(config, monkeypatch, platform, enabled):
+    monkeypatch.setattr(core.sys, "platform", platform)
+    _settings_in(config, screen_overlay=enabled)
+    setup = core.build_setup()
+    names = [d["name"] for d in setup["tools"][0]["functionDeclarations"]]
+    wanted = platform == "darwin" and enabled
+    assert names == (["ask_hermes", "steer_hermes", "cancel_hermes"]
+                     + (["annotate_screen", "clear_annotations"] if wanted else []))
+    assert (core._OVERLAY_POLICY in _text(setup)) is wanted
+
+
+def test_overlay_declarations_shape():
+    assert [d["name"] for d in core.tool_declarations()] == ["ask_hermes", "steer_hermes", "cancel_hermes"]
+    annotate, clear = core.tool_declarations(include_overlay=True)[3:]
+    assert annotate["behavior"] == clear["behavior"] == "NON_BLOCKING"
+    assert annotate["parameters"]["required"] == ["items"]
+    items = annotate["parameters"]["properties"]["items"]["items"]
+    assert items["required"] == ["kind"]
+    assert set(items["properties"]) == {"kind", "box", "from", "to", "label", "color", "ttl_sec"}
+    assert items["properties"]["kind"]["enum"] == ["arrow", "circle", "box", "spotlight", "label"]
+    assert clear["parameters"] == {"type": "OBJECT", "properties": {}}
+    assert core._OVERLAY_POLICY not in core.build_system_instruction(core.DEFAULT_SETTINGS,
+                                                                    proactive_video=True)
+
+
+def test_normalize_annotations_clamps_and_orders():
+    assert core.normalize_annotations([{
+        "kind": "box", "box": [1200, 900.6, -5, 100], "color": "rose", "label": "  Save\n button  ",
+        "ttl_sec": 9999, "extra": "dropped",
+    }]) == [{"kind": "box", "color": "rose", "ttl_sec": 300.0, "box": [0, 100, 1000, 901],
+             "label": "Save button"}]
+    assert core.normalize_annotations([{"kind": "arrow", "from": [-1, 2000], "to": [10, 20],
+                                        "color": "plaid", "ttl_sec": -4}]) == [
+        {"kind": "arrow", "color": "cyan", "ttl_sec": 0.0, "from": [0, 1000], "to": [10, 20]}]
+    long = core.normalize_annotations([{"kind": "label", "to": [1, 1], "label": "x" * 90,
+                                        "ttl_sec": "soon"}])
+    assert len(long[0]["label"]) == 60 and long[0]["ttl_sec"] == 0.0
+
+
+@pytest.mark.parametrize("item", [
+    "circle", None, {}, {"kind": "star", "box": [1, 2, 3, 4]}, {"kind": ["box"], "box": [1, 2, 3, 4]},
+    {"kind": "circle"}, {"kind": "box", "box": [1, 2, 3]}, {"kind": "spotlight", "to": [1, 2]},
+    {"kind": "box", "box": [1, 2, "3", 4]}, {"kind": "box", "box": [1, 2, True, 4]},
+    {"kind": "box", "box": [1, 2, float("nan"), 4]}, {"kind": "arrow", "from": [1, 2]},
+    {"kind": "arrow", "to": [1, 2, 3]}, {"kind": "label", "to": [1, 2]},
+    {"kind": "label", "to": [1, 2], "label": "   "}, {"kind": "label", "label": "hi"},
+])
+def test_normalize_annotations_drops_unusable_items(item):
+    assert core.normalize_annotations([item]) == []
+
+
+def test_normalize_annotations_caps_at_twelve_and_accepts_box_targets():
+    bad = [{"kind": "nope"}] * 3
+    good = [{"kind": "arrow", "box": [i, i, i, i]} for i in range(20)]
+    drawn = core.normalize_annotations(bad + good)
+    assert [d["box"][0] for d in drawn] == list(range(12))
+    assert core.normalize_annotations([{"kind": "label", "box": [1, 2, 3, 4], "label": "ok"}])
+    assert core.normalize_annotations("nope") == core.normalize_annotations(None) == []
+
+
+def test_overlay_lifecycle(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    manager = core._overlay
+    state = manager.update_state({"active": True, "bot_name": "Test Bot", "phase": "listening",
+                                  "muted": False, "source": "display:1", "sharing": "true",
+                                  "show_notch": True, "junk": 1})
+    assert state == {"ok": True, "supported": True, "running": True, "count": 0, "actions": []}
+    helper = spawned[0]
+    assert helper.command == ["fake-overlay"]
+    assert helper.kwargs == {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+                             "stderr": subprocess.DEVNULL, "text": True, "bufsize": 1}
+    assert helper.sent[0] == {"cmd": "state", "active": True, "bot_name": "Test Bot", "phase": "listening",
+                              "source": "display:1", "muted": False, "sharing": True, "show_notch": True}
+
+    drawn = manager.annotate([{"kind": "circle", "box": [1, 2, 3, 4]}], source="window:5")
+    assert drawn == {"ok": True, "supported": True, "running": True, "count": 1, "drawn": 1}
+    assert helper.sent[1] == {"cmd": "annotate", "replace": True, "source": "window:5", "items": [
+        {"kind": "circle", "color": "cyan", "ttl_sec": 0.0, "box": [1, 2, 3, 4]}]}
+    assert manager.annotate([{"kind": "arrow", "to": [1, 2]}] * 12, replace=False)["count"] == 13
+    assert manager.annotate([{"kind": "arrow", "to": [1, 2]}] * 12, replace=False)["count"] == 20
+
+    helper.stdout.emit("not json\n", "[1]\n", {"event": "annotated", "count": 7},
+                       {"event": "action", "action": "mute"}, {"event": "action", "action": 3},
+                       {"event": "action", "action": "end"})
+    state = manager.update_state({"phase": "speaking"})
+    assert state["actions"] == ["mute", "end"] and state["count"] == 7
+    assert manager.update_state({})["actions"] == []
+    helper.stdout.emit({"event": "cleared", "count": 0})
+    assert manager.update_state({})["count"] == 0
+
+    manager.annotate([{"kind": "circle", "box": [1, 2, 3, 4]}])
+    assert manager.clear() == {"ok": True, "count": 0}
+    assert helper.sent[-1] == {"cmd": "clear"} and len(spawned) == 1
+
+    helper.stdout.emit({"event": "action", "action": "mute"})
+    assert manager.stop() == {"ok": True, "running": False, "count": 0}
+    assert helper.sent[-1] == {"cmd": "quit"} and helper.closed and helper.calls == []
+    assert not manager._actions and manager.stop()["ok"]
+
+
+def test_overlay_pill_clear_resets_count_without_a_cleared_event(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    manager = core._overlay
+    assert manager.annotate([{"kind": "arrow", "to": [1, 2]}])["count"] == 1
+    spawned[0].stdout.emit({"event": "action", "action": "clear_annotations"})
+    state = manager.update_state({})
+    assert state["actions"] == ["clear_annotations"] and state["count"] == 0
+    spawned[0].stdout.emit({"event": "action", "action": "clear_annotations"},
+                           {"event": "action", "action": "toggle_mute"},
+                           {"event": "annotated", "count": 2})
+    state = manager.update_state({})
+    assert state["actions"] == ["toggle_mute"] and state["count"] == 2
+
+
+def test_overlay_manager_disable_stops_mid_call(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    manager = core._overlay
+    assert manager.update_state({"active": True})["running"]
+    state = manager.update_state({"active": True, "screen_overlay": False})
+    assert state["ok"] and not state["running"] and state["count"] == 0
+    assert len(spawned) == 1 and spawned[0].sent[-1] == {"cmd": "quit"}
+
+
+def test_overlay_inactive_state_stops_the_helper(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    core.overlay_state({"active": True})
+    assert core.overlay_state({"active": False}) == {"ok": True, "supported": True, "running": False,
+                                                     "count": 0, "actions": []}
+    assert spawned[0].sent[-1] == {"cmd": "quit"}
+    assert core.overlay_state({"active": False})["ok"] and len(spawned) == 1
+
+
+@pytest.mark.parametrize("request_", [
+    lambda: core.overlay_state({"active": True}),
+    lambda: core.overlay_annotate({"items": [{"kind": "arrow", "to": [1, 2]}]}),
+])
+def test_overlay_request_overtaken_by_stop_does_not_reopen_it(config, monkeypatch, request_):
+    spawned = _fake_helper(monkeypatch)
+
+    def stop_while_reading():
+        core.overlay_stop()
+        return config
+
+    monkeypatch.setattr(core, "_read_config", stop_while_reading)
+    assert request_()["running"] is False and spawned == []
+    monkeypatch.setattr(core, "_read_config", lambda: config)
+    assert request_()["running"] is True and len(spawned) == 1
+
+
+def test_overlay_queue_is_bounded_and_a_dead_helper_is_replaced(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    core._overlay.update_state({})
+    spawned[0].stdout.emit(*({"event": "action", "action": str(i)} for i in range(40)))
+    assert core._overlay.update_state({})["actions"] == [str(i) for i in range(8, 40)]
+    core._overlay.annotate([{"kind": "circle", "box": [1, 2, 3, 4]}])
+    spawned[0].exit(1)
+    state = core._overlay.update_state({})
+    assert len(spawned) == 2 and state["running"] and state["count"] == 0
+
+
+def test_overlay_broken_pipe_is_clean(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    core._overlay.update_state({})
+    spawned[0].broken = True
+    assert core._overlay.update_state({})["ok"] is False
+    result = core._overlay.annotate([{"kind": "circle", "box": [1, 2, 3, 4]}])
+    assert result["ok"] is False and result["count"] == 0 and result["drawn"] == 0
+    assert core._overlay.clear() == {"ok": True, "count": 0}
+    assert core._overlay.stop()["ok"]
+
+
+def test_overlay_stop_kills_a_hung_helper(monkeypatch):
+    spawned = _fake_helper(monkeypatch, hang=True)
+    core._overlay.update_state({})
+    assert core._overlay.stop() == {"ok": True, "running": False, "count": 0}
+    assert spawned[0].calls == ["terminate", "kill"]
+
+
+def test_overlay_clear_and_stop_never_start_a_helper(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    assert core.overlay_clear() == {"ok": True, "count": 0}
+    assert core.overlay_stop() == {"ok": True, "running": False, "count": 0}
+    assert spawned == []
+
+
+def test_overlay_that_cannot_start_reports_it(monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing to run"))
+    state = core.overlay_state({"active": True})
+    assert not state["ok"] and state["supported"] and not state["running"] and state["error"]
+    assert core.overlay_annotate({"items": [{"kind": "arrow", "to": [1, 2]}]})["ok"] is False
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_overlay_off_macos(monkeypatch, platform):
+    monkeypatch.setattr(core.sys, "platform", platform)
+    monkeypatch.setattr(core.subprocess, "Popen", lambda *a, **k: pytest.fail("must not spawn"))
+    monkeypatch.setattr(core.subprocess, "run", lambda *a, **k: pytest.fail("must not compile"))
+    assert _REAL_ENSURE_OVERLAY() is None
+    state = core.overlay_state({"active": True})
+    assert state["ok"] is False and state["supported"] is False and state["running"] is False
+    assert state["count"] == 0 and state["actions"] == []
+    assert state["error"] == "Screen overlay is only supported on macOS."
+    assert core.overlay_annotate({"items": [{"kind": "arrow", "to": [1, 2]}]})["supported"] is False
+    assert core.overlay_state({"active": False})["ok"] is True
+
+
+def test_overlay_annotate_validates_and_reads_replace(monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    for body in ({}, {"items": []}, {"items": [{"kind": "nope"}]}, None):
+        with pytest.raises(core.GeminiApiError) as refused:
+            core.overlay_annotate(body)
+        assert refused.value.status == 400
+    assert spawned == []
+    item = {"kind": "arrow", "to": [1, 2]}
+    core.overlay_annotate({"items": [item], "replace": "false"})
+    core.overlay_annotate({"items": [item]})
+    assert [command["replace"] for command in spawned[0].sent] == [False, True]
+    assert "source" not in spawned[0].sent[0]
+
+
+def test_overlay_turned_off_never_runs(config, monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    core.overlay_state({"active": True})
+    _settings_in(config, screen_overlay=False)
+    state = core.overlay_state({"active": True})
+    assert state["ok"] is False and state["running"] is False and state["actions"] == []
+    assert spawned[0].sent[-1] == {"cmd": "quit"}
+    assert core.overlay_annotate({"items": [{"kind": "arrow", "to": [1, 2]}]})["ok"] is False
+    assert len(spawned) == 1
+
+
+def test_overlay_bot_name_comes_from_the_profile(home, monkeypatch):
+    spawned = _fake_helper(monkeypatch)
+    (home / "profiles" / "alpha" / "profile.yaml").write_text("display_name: Alpha Bot\n")
+    core.overlay_state({"active": True}, "alpha")
+    assert spawned[0].sent[-1]["bot_name"] == "Alpha Bot"
+    core.overlay_state({"active": True, "bot_name": "Given"}, "alpha")
+    assert spawned[0].sent[-1]["bot_name"] == "Given"
+    core.overlay_state({"active": True})
+    assert spawned[0].sent[-1]["bot_name"] == "Hermes"
+
+
+def test_overlay_is_stopped_at_exit(monkeypatch):
+    registered = []
+    monkeypatch.setattr("atexit.register", lambda func, *a, **k: registered.append(func) or func)
+    module = _load("glive_inline_atexit_core", ROOT / "core.py")
+    assert module._overlay.stop in registered
+
+
+def _overlay_build(monkeypatch, tmp_path, fail=False) -> list:
+    compiled = []
+
+    def run(command, **kwargs):
+        compiled.append((command, kwargs))
+        Path(command[-1]).write_text("binary")
+        Path(command[-1]).chmod(0o755)
+        if fail:
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0)
+
+    core._OVERLAY_SCRIPT.parent.mkdir(parents=True)
+    core._OVERLAY_SCRIPT.write_text("// swift")
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    monkeypatch.setattr(core, "_SWIFT_TOOLCHAINS", (str(tmp_path),))
+    monkeypatch.setattr(core.subprocess, "run", run)
+    return compiled
+
+
+def test_overlay_compiles_once_and_again_when_the_script_changes(monkeypatch, tmp_path):
+    compiled = _overlay_build(monkeypatch, tmp_path)
+    binary = core._OVERLAY_BINARY
+    assert _REAL_ENSURE_OVERLAY() == _REAL_ENSURE_OVERLAY() == [str(binary)]
+    assert len(compiled) == 1
+    command, kwargs = compiled[0]
+    assert command[:2] == ["/usr/bin/swiftc", "-O"] and str(core._OVERLAY_SCRIPT) in command
+    assert {"AppKit", "CoreGraphics", "QuartzCore"} <= set(command) and kwargs["timeout"] == 30
+    assert [p.name for p in binary.parent.iterdir()] == ["screen-overlay"]
+    later = binary.stat().st_mtime + 10
+    os.utime(core._OVERLAY_SCRIPT, (later, later))
+    assert _REAL_ENSURE_OVERLAY() == [str(binary)] and len(compiled) == 2
+
+
+def test_overlay_failed_compile_falls_back_to_the_script_once(monkeypatch, tmp_path):
+    compiled = _overlay_build(monkeypatch, tmp_path, fail=True)
+    script = ["/usr/bin/swift", str(core._OVERLAY_SCRIPT)]
+    assert _REAL_ENSURE_OVERLAY() == _REAL_ENSURE_OVERLAY() == script
+    assert len(compiled) == 1 and list(core._OVERLAY_BINARY.parent.iterdir()) == []
+
+
+def test_overlay_without_a_toolchain_does_not_run(monkeypatch, tmp_path):
+    compiled = _overlay_build(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "_SWIFT_TOOLCHAINS", ())
+    assert _REAL_ENSURE_OVERLAY() is None and compiled == []
+
+
+def test_overlay_routes(monkeypatch, config):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _load("glive_inline_overlay_api", ROOT / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(api.core, "_read_config", lambda: config)
+    monkeypatch.setattr(api.core, "_secret", lambda name: "")
+    spawned = _fake_helper(monkeypatch, module=api.core)
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    try:
+        state = client.post("/overlay/state", json={"active": True, "phase": "listening"})
+        assert state.status_code == 200 and state.json()["running"] is True
+        drawn = client.post("/overlay/annotate", json={"items": [{"kind": "circle", "box": [1, 2, 3, 4]}]})
+        assert drawn.status_code == 200 and drawn.json()["count"] == 1
+        assert client.post("/overlay/annotate", json={"items": []}).status_code == 400
+        assert client.post("/overlay/clear").json() == {"ok": True, "count": 0}
+        assert client.post("/overlay/stop").json() == {"ok": True, "running": False, "count": 0}
+        assert [command["cmd"] for command in spawned[0].sent] == ["state", "annotate", "clear", "quit"]
+        assert client.post("/overlay/state", params={"profile": "../x"},
+                           json={"active": True}).status_code == 400
+    finally:
+        api.core._overlay.stop()
 
 
 # ── profile sync ────────────────────────────────────────────────────────────────────────────────

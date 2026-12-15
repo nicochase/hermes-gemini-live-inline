@@ -1,6 +1,6 @@
 // Run with node --experimental-vm-modules --test and the host's React dependencies on NODE_PATH.
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -9,7 +9,10 @@ import vm from 'node:vm'
 const require = createRequire(import.meta.url)
 const React = require('react')
 const { JSDOM } = require('jsdom')
-const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+// Exercise the current sources through the build step without writing the release bundle.
+const source = execFileSync('python3', ['-B', '-c', "import runpy; print(runpy.run_path('scripts/build.py')['bundle'](), end='')"], {
+  cwd: new URL('..', import.meta.url), encoding: 'utf8',
+})
 
 function atom(value) {
   const listeners = new Set()
@@ -26,7 +29,12 @@ async function until(condition) {
   assert.ok(condition(), 'expected host or UI update')
 }
 
-async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings } = {}) {
+function screenOverlaySwitch(document) {
+  return [...document.querySelectorAll('[role="switch"]')]
+    .find(button => button.getAttribute('aria-label') === 'Screen notch & drawing')
+}
+
+async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings, fullSettings = false, overlay = false } = {}) {
   const dom = new JSDOM('<main></main>')
   const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   globalThis.window = dom.window
@@ -35,13 +43,16 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   const { createRoot } = require('react-dom/client')
   const root = createRoot(document.body.firstElementChild)
   const stores = []
-  let socket, eventListener, dispose, contributions
+  let socket, eventListener, dispose, contributions, settingsPage
   const composer = [], calls = [], frames = [], logs = []
+  const overlayRequests = []
+  let annotationCount = 0
+  let saved = settings
   const profile = 'assistant'
   const name = process.env.TEST_AGENT_DISPLAY_NAME || 'Demo Assistant'
   const state = { activeSessionId: atom(draft ? null : 'runtime'), focusedSessionId: atom(draft ? null : 'runtime'), focusedStoredSessionId: atom(draft ? null : 'stored'),
     profile: atom(profile), focusedSessionProfile: atom(profile) }
-  const rows = [{ name: profile, display_name: name }]
+  const rows = [{ name: profile, display_name: overlay ? `${name} — Guide` : name }]
   const host = { state, profiles: { list: () => rows }, notify() {},
     composer: { submit(address, text) { composer.push([address, text]); return claimed } },
     async request(method, params) {
@@ -84,6 +95,10 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   }
   for (const id of ['Badge', 'Button', 'Codicon', 'Input', 'PopoverContent', 'PopoverTrigger', 'SegmentedControl',
     'Select', 'SelectContent', 'SelectItem', 'SelectTrigger', 'SelectValue', 'Switch', 'Textarea']) sdk[id] = children
+  sdk.Button = ({ disabled, onClick, children }) => React.createElement('button', { disabled, onClick }, children)
+  sdk.Switch = ({ checked, disabled, onCheckedChange, 'aria-label': label }) => React.createElement('button', {
+    role: 'switch', 'aria-checked': checked, 'aria-label': label, disabled, onClick: () => onCheckedChange(!checked),
+  })
   const saves = []
   if (settings) {
     sdk.Popover = ({ open, onOpenChange, children }) => React.createElement('div', {
@@ -103,13 +118,27 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   await bundle.evaluate()
   bundle.namespace.default.register({
     registerMany(entries) { contributions = entries },
+    registerSettingsPage(page) { settingsPage = page },
     onDispose(fn) { dispose = fn },
     onEvent(type, fn) { assert.equal(type, '*'); eventListener = fn; return () => { eventListener = null } },
     async rest(path, opts) {
-      if (path.startsWith('/status')) return { key_found: true, settings }
-      if (path.startsWith('/settings')) saves.push({ ...opts.body })
+      if (path.startsWith('/status')) return { key_found: true, settings: saved }
+      if (path.startsWith('/settings')) {
+        const { profile, ...patch } = opts.body
+        saves.push({ profile, ...patch })
+        saved = { ...saved, ...patch }
+      }
       if (path.startsWith('/profiles')) return rows
-      if (path.startsWith('/session')) return { token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off' }
+      if (path.startsWith('/session')) return {
+        token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off', overlay_supported: Boolean(overlay),
+      }
+      if (path.startsWith('/overlay/')) {
+        overlayRequests.push({ path, method: opts.method, body: JSON.parse(JSON.stringify(opts.body)) })
+        if (overlay === 'missing') throw new Error('404')
+        if (path.startsWith('/overlay/annotate')) return { ok: true, count: annotationCount = 2, drawn: 2 }
+        if (path.startsWith('/overlay/clear') || path.startsWith('/overlay/stop')) annotationCount = 0
+        return { ok: true, count: annotationCount, actions: [] }
+      }
       if (path.startsWith('/screen-frame')) return { ok: true, data: '/9j/2Q==' }
       if (path.startsWith('/log-turn')) logs.push(path)
       return {}
@@ -126,6 +155,11 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
     else delete globalThis.window
   })
   const command = id => contributions.find(row => row.id === 'cmd-' + id).data.run()
+  if (fullSettings) {
+    root.render(settingsPage.render())
+    await until(() => document.querySelector('.gli-savenote')?.textContent === 'No unsaved changes')
+    return { document, saves }
+  }
   if (settings) {
     root.render(contributions.find(row => row.id === 'trigger').render())
     await until(() => document.querySelector('.gli-trigger-chevron'))
@@ -140,13 +174,13 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   const speak = text => socket.message({ serverContent: { inputTranscription: { text } } })
   const model = text => socket.message({ serverContent: { outputTranscription: { text } } })
   const ask = () => socket.message({ toolCall: { functionCalls: [{ id: 'ask', name: 'ask_hermes', args: { request: 'Review it' } }] } })
-  return { command, composer, calls, document, state, name, logs, frames, speak, model, ask, snapshot,
+  return { command, composer, calls, document, state, name, logs, frames, speak, model, ask, snapshot, overlayRequests,
     message: data => socket.message(data), event: evt => eventListener(evt) }
 }
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.1\.5/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.1\.6/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
@@ -160,6 +194,74 @@ test('quick timing shows custom values and saves numeric presets to the selected
   assert.match(selected(pause), /1\.8s/)
   assert.doesNotMatch(buffer.textContent, /Currently/)
   assert.deepEqual(saves, [{ profile: 'assistant', silence_duration_ms: 1800 }, { profile: 'assistant', settle_ms: 200 }])
+})
+
+test('the quick menu saves the screen notch switch to the selected profile', async t => {
+  const { document, saves } = await mount(t, { settings: {} })
+  const toggle = screenOverlaySwitch(document)
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  toggle.click()
+  await until(() => saves.length === 1 && toggle.getAttribute('aria-checked') === 'false')
+  assert.deepEqual(saves, [{ profile: 'assistant', screen_overlay: false }])
+})
+
+test('the Vision & Screen Capture card saves the screen notch switch per profile', async t => {
+  const { document, saves } = await mount(t, { fullSettings: true, settings: { screen_overlay: false } })
+  const toggle = screenOverlaySwitch(document)
+  const card = toggle.closest('section')
+  assert.equal(card.querySelector('h3').textContent, 'Vision & Screen Capture')
+  assert.match(card.textContent, /Show the floating call pill and let Gemini draw arrows, highlights, and labels on your shared screen \(macOS\)\./)
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  toggle.click()
+  await until(() => document.querySelector('.gli-savebar button:enabled'))
+  assert.deepEqual(saves, [])
+  document.querySelector('.gli-savebar button').click()
+  await until(() => saves.length === 1 && document.querySelector('.gli-savebar button:disabled'))
+  assert.deepEqual(saves, [{ profile: 'assistant', screen_overlay: true }])
+})
+
+test('the call shows and clears a drawing count through the scoped overlay routes', async t => {
+  const h = await mount(t, { screen: true, overlay: true })
+  const requests = h.overlayRequests
+  const clearPill = () => [...h.document.querySelectorAll('.gli-row2 button')].find(button => /^Clear drawings/.test(button.textContent))
+  assert.equal(clearPill(), undefined)
+  assert.deepEqual(requests.find(request => request.path === '/overlay/state?profile=assistant'), {
+    path: '/overlay/state?profile=assistant', method: 'POST', body: {
+      active: true, bot_name: h.name, phase: 'listening', muted: false, source: 'display:1', sharing: true, show_notch: true,
+    },
+  })
+  const items = [{ kind: 'arrow', to: [300, 400] }, { kind: 'box', box: [280, 380, 320, 420] }]
+  h.speak('Which button do I click?')
+  h.message({ toolCall: { functionCalls: [{ id: 'point', name: 'annotate_screen', args: { items } }] } })
+  h.message({ serverContent: { turnComplete: true } })
+  await until(() => clearPill()?.textContent === 'Clear drawings (2)')
+  assert.deepEqual(requests.find(request => request.path.startsWith('/overlay/annotate')), {
+    path: '/overlay/annotate?profile=assistant', method: 'POST', body: { items, replace: true, source: 'display:1' },
+  })
+  clearPill().click()
+  await until(() => !clearPill())
+  assert.deepEqual(requests.find(request => request.path.startsWith('/overlay/clear')), {
+    path: '/overlay/clear', method: 'POST', body: {},
+  })
+  assert.deepEqual(h.composer, [])
+  assert.deepEqual(h.logs, [])
+  h.command('toggle')
+  await until(() => !h.snapshot().active)
+  assert.deepEqual(requests.find(request => request.path.startsWith('/overlay/stop')), {
+    path: '/overlay/stop', method: 'POST', body: {},
+  })
+})
+
+test('a missing overlay route leaves the call active and usable', async t => {
+  const h = await mount(t, { overlay: 'missing' })
+  await until(() => h.snapshot().screenOverlay === false)
+  assert.equal(h.overlayRequests.length, 1)
+  h.speak('Check the report.')
+  h.ask()
+  await until(() => h.composer.length === 1)
+  assert.deepEqual(h.composer, [['stored', 'Check the report.']])
+  assert.equal(h.overlayRequests.length, 1)
+  assert.equal(h.snapshot().active, true)
 })
 
 test('the open composer receives speech and the call reads back its completed reply', async t => {

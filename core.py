@@ -9,6 +9,7 @@ constraints carry the whole session setup.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import collections
 import contextlib
@@ -16,6 +17,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import stat
@@ -34,7 +36,7 @@ from typing import Any, Iterator, Optional
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live-inline"
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 TOKEN_URL = f"{API_ROOT}/v1beta/auth_tokens"
@@ -97,6 +99,19 @@ _SWIFT_TOOLCHAINS = ("/Library/Developer/CommandLineTools/usr/bin/swift",
 _SKIP_OWNERS = frozenset({"Window Server", "Control Center", "Dock", "Notification Center"})
 _MIN_WINDOW_WIDTH, _MIN_WINDOW_HEIGHT, _MAX_WINDOWS = 120, 80, 30
 
+_PLUGIN_DIR = Path(__file__).resolve().parent
+_OVERLAY_SCRIPT = _PLUGIN_DIR / "scripts" / "screen_overlay.swift"
+_OVERLAY_BINARY = _PLUGIN_DIR / "bin" / "screen-overlay"
+OVERLAY_COMPILE_TIMEOUT = 30
+OVERLAY_QUIT_TIMEOUT = 1.5
+ANNOTATION_KINDS = ("arrow", "circle", "box", "spotlight", "label")
+ANNOTATION_COLORS = ("cyan", "emerald", "amber", "rose", "violet", "white")
+_MAX_ANNOTATIONS, _MAX_DRAWN, _ANNOTATION_LABEL_CHARS, _MAX_TTL_SEC = 12, 20, 60, 300.0
+_OVERLAY_UNSUPPORTED = "Screen overlay is only supported on macOS."
+_OVERLAY_DISABLED = "Screen notch & drawing is turned off in settings."
+_OVERLAY_UNAVAILABLE = ("The screen overlay could not start. It needs the Xcode Command Line Tools "
+                        "(xcode-select --install).")
+
 _PERSONA_LIMIT = 12000
 _INSTRUCTIONS_LIMIT = 4000
 _HISTORY_TURNS = 12
@@ -108,6 +123,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "model": DEFAULT_MODEL,
     "voice": DEFAULT_VOICE,
     "proactive_video": True,
+    "screen_overlay": True,
     "thinking_level": "minimal",
     "silence_duration_ms": 700,
     "google_search": False,
@@ -830,6 +846,16 @@ visible clearly matters to what they are doing or asked you to watch for, then s
 sentence. Never narrate the screen, never interrupt their speech, and never start work from what \
 you see without them asking."""
 
+_OVERLAY_POLICY = """\
+Screen drawing:
+- While screen sharing is on and the user asks where something is, what to click, or to walk through \
+what is visible, call annotate_screen directly in the same turn while explaining. Do NOT delegate \
+simple screen pointing to ask_hermes.
+- Coordinates are normalized 0 to 1000 ([ymin, xmin, ymax, xmax], top-left 0,0 to bottom-right \
+1000,1000). Use replace: true by default so the screen stays clean. If an annotation looks slightly \
+off in the next video frame, call annotate_screen again with replace: true to adjust it.
+- Call clear_annotations when done explaining or when the user asks to clear the screen."""
+
 
 def _clean(value: Any, limit: int) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
@@ -864,7 +890,8 @@ def _history_lines(history: Any) -> list[str]:
 
 
 def build_system_instruction(settings: dict[str, Any], *, proactive_video: bool,
-                             history: Any = None, context: Optional[dict[str, Any]] = None) -> str:
+                             history: Any = None, context: Optional[dict[str, Any]] = None,
+                             screen_overlay: bool = False) -> str:
     context = context if isinstance(context, dict) else {}
     mode = _coerce_setting("delegation_mode", settings.get("delegation_mode"))
     delegation = _DELEGATION[mode or DEFAULT_SETTINGS["delegation_mode"]]
@@ -878,6 +905,8 @@ def build_system_instruction(settings: dict[str, Any], *, proactive_video: bool,
         parts.append(_SEARCH_POLICY)
     if proactive_video:
         parts.append(_PROACTIVE_POLICY)
+    if screen_overlay:
+        parts.append(_OVERLAY_POLICY)
     extra = str(settings.get("instructions") or "").strip()
     if extra:
         parts.append(f"The user's own instructions for this voice:\n{extra[:_INSTRUCTIONS_LIMIT]}")
@@ -913,7 +942,38 @@ _VISUAL = _string("What is visible on the user's screen or webcam that Hermes ne
                   "omit this field when no video is shared (never pass 'None' or 'N/A').")
 
 
-def tool_declarations() -> list[dict[str, Any]]:
+def _coordinates(description: str) -> dict[str, Any]:
+    return {"type": "ARRAY", "items": {"type": "INTEGER"}, "description": description}
+
+
+def _overlay_declarations() -> list[dict[str, Any]]:
+    item = {"type": "OBJECT", "required": ["kind"], "properties": {
+        "kind": {"type": "STRING", "enum": list(ANNOTATION_KINDS), "description": "Annotation shape."},
+        "box": _coordinates("Target region [ymin, xmin, ymax, xmax] in 0-1000 normalized coords."),
+        "from": _coordinates("Optional arrow start point [y, x] in 0-1000 coords."),
+        "to": _coordinates("Optional arrow tip or label anchor [y, x] in 0-1000 coords."),
+        "label": _string("Short caption (up to 60 chars)."),
+        "color": {"type": "STRING", "enum": list(ANNOTATION_COLORS),
+                  "description": "Highlight color (default cyan)."},
+        "ttl_sec": {"type": "NUMBER",
+                    "description": "Optional auto-clear timeout in seconds (0 stays until cleared)."}}}
+    return [
+        {"name": "annotate_screen", "behavior": "NON_BLOCKING",
+         "description": "Draw temporary arrows, circles, boxes, spotlights, or labels directly on the "
+                        "user's shared screen or window while speaking. Coordinates are normalized 0 to "
+                        "1000 (y: 0 top to 1000 bottom, x: 0 left to 1000 right). Use directly whenever "
+                        "pointing out UI elements or walking through what is on screen.",
+         "parameters": {"type": "OBJECT", "required": ["items"], "properties": {
+             "replace": {"type": "BOOLEAN", "description": "Clear previous annotations first (default "
+                                                          "true). Set false to add onto existing drawings."},
+             "items": {"type": "ARRAY", "description": "Up to 12 annotations to draw.", "items": item}}}},
+        {"name": "clear_annotations", "behavior": "NON_BLOCKING",
+         "description": "Remove all visual annotations and highlights from the user's screen.",
+         "parameters": {"type": "OBJECT", "properties": {}}},
+    ]
+
+
+def tool_declarations(include_overlay: bool = False) -> list[dict[str, Any]]:
     return [
         {"name": "ask_hermes", "behavior": "NON_BLOCKING",
          "description": "Hand a task or question to the Hermes agent. It runs in the background.",
@@ -927,6 +987,7 @@ def tool_declarations() -> list[dict[str, Any]]:
              "visual_context": _VISUAL}}},
         {"name": "cancel_hermes", "behavior": "NON_BLOCKING",
          "description": "Stop the running Hermes task. Only when the user asks to stop it."},
+        *(_overlay_declarations() if include_overlay else []),
     ]
 
 
@@ -979,7 +1040,8 @@ def build_setup(settings: Optional[dict[str, Any]] = None, *, history: Any = Non
             "silenceDurationMs": opts["silence_duration_ms"],
         }
 
-    tools: list[dict[str, Any]] = [{"functionDeclarations": tool_declarations()}]
+    overlay = opts["screen_overlay"] and sys.platform == "darwin"
+    tools: list[dict[str, Any]] = [{"functionDeclarations": tool_declarations(include_overlay=overlay)}]
     if opts["google_search"]:
         tools.append({"googleSearch": {}})
 
@@ -987,7 +1049,8 @@ def build_setup(settings: Optional[dict[str, Any]] = None, *, history: Any = Non
         "model": f"models/{opts['model']}",
         "generationConfig": generation,
         "systemInstruction": {"parts": [{"text": build_system_instruction(
-            opts, proactive_video=opts["proactive_video"], history=history, context=context)}]},
+            opts, proactive_video=opts["proactive_video"], history=history, context=context,
+            screen_overlay=overlay)}]},
         "tools": tools,
         "inputAudioTranscription": {},
         "outputAudioTranscription": {},
@@ -1046,6 +1109,7 @@ def _create_session(body: dict[str, Any]) -> dict[str, Any]:
     return {**{name: opts[name] for name in DEFAULT_SETTINGS},
             "proactive_video_pref": settings["proactive_video"],
             "log_all_turns": settings["log_all_turns"], "rant_lock": opts["rant_lock"],
+            "overlay_supported": sys.platform == "darwin",
             "token": token, "ws_url": WS_URL, "expires_at": _iso(expires), "resumed": bool(handle)}
 
 
@@ -1195,6 +1259,298 @@ def capture_screen_frame(source: Optional[str] = None, max_width: int = FRAME_MA
             "bytes": len(raw), "source": resolved}
 
 
+# ── screen overlay ──────────────────────────────────────────────────────────────────────────────
+
+def _coords(value: Any, size: int) -> Optional[list[int]]:
+    """*size* finite numbers clamped into 0..1000, else ``None``."""
+    if not isinstance(value, (list, tuple)) or len(value) != size:
+        return None
+    out = []
+    for number in value:
+        if isinstance(number, bool) or not isinstance(number, (int, float)):
+            return None
+        if isinstance(number, float) and not math.isfinite(number):
+            return None
+        out.append(int(round(max(0, min(1000, number)))))
+    return out
+
+
+def _ttl(value: Any) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return 0.0 if math.isnan(seconds) else max(0.0, min(_MAX_TTL_SEC, seconds))
+
+
+def normalize_annotations(items: Any) -> list[dict[str, Any]]:
+    """The drawable annotations in *items*, cleaned and clamped; unusable entries are skipped."""
+    out: list[dict[str, Any]] = []
+    for item in items if isinstance(items, list) else []:
+        kind = item.get("kind") if isinstance(item, dict) else None
+        if not isinstance(kind, str) or kind not in ANNOTATION_KINDS:
+            continue
+        box, start, end = _coords(item.get("box"), 4), _coords(item.get("from"), 2), _coords(item.get("to"), 2)
+        if box:
+            box = [min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])]
+        label = _clean(item.get("label"), _ANNOTATION_LABEL_CHARS)
+        if kind in ("circle", "box", "spotlight"):
+            usable = bool(box)
+        else:
+            usable = bool(end or box) and (kind != "label" or bool(label))
+        if not usable:
+            continue
+        color = item.get("color")
+        clean: dict[str, Any] = {
+            "kind": kind,
+            "color": color if isinstance(color, str) and color in ANNOTATION_COLORS else "cyan",
+            "ttl_sec": _ttl(item.get("ttl_sec")),
+        }
+        clean.update({key: value for key, value in
+                      (("box", box), ("from", start), ("to", end), ("label", label)) if value})
+        out.append(clean)
+        if len(out) == _MAX_ANNOTATIONS:
+            break
+    return out
+
+
+_overlay_failed_build: Optional[tuple[str, int]] = None  # script that did not compile, not retried
+
+
+def _ensure_overlay_binary() -> Optional[list[str]]:
+    """The command that runs the overlay helper, compiling it when needed; ``None`` if it cannot run."""
+    global _overlay_failed_build
+    if sys.platform != "darwin":
+        return None
+    try:
+        written = _OVERLAY_SCRIPT.stat().st_mtime_ns if _OVERLAY_SCRIPT.is_file() else None
+        if (_OVERLAY_BINARY.is_file() and os.access(_OVERLAY_BINARY, os.X_OK)
+                and (written is None or _OVERLAY_BINARY.stat().st_mtime_ns >= written)):
+            return [str(_OVERLAY_BINARY)]
+    except OSError:
+        return None
+    # /usr/bin/swift without a toolchain opens an install dialog, so look for one first.
+    if written is None or not any(os.path.exists(path) for path in _SWIFT_TOOLCHAINS):
+        return None
+    interpreted = ["/usr/bin/swift", str(_OVERLAY_SCRIPT)]
+    build = (str(_OVERLAY_SCRIPT), written)
+    if _overlay_failed_build == build:
+        return interpreted
+    partial = _OVERLAY_BINARY.with_name(f".{_OVERLAY_BINARY.name}.{os.getpid()}.tmp")
+    try:
+        _OVERLAY_BINARY.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["/usr/bin/swiftc", "-O", "-framework", "AppKit", "-framework", "CoreGraphics",
+                        "-framework", "QuartzCore", str(_OVERLAY_SCRIPT), "-o", str(partial)],
+                       check=True, capture_output=True, timeout=OVERLAY_COMPILE_TIMEOUT)
+        os.replace(partial, _OVERLAY_BINARY)
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.warning("%s: screen overlay did not compile (%s)", PLUGIN_ID, type(exc).__name__)
+        _overlay_failed_build = build
+        with contextlib.suppress(OSError):
+            partial.unlink()
+        return interpreted
+    return [str(_OVERLAY_BINARY)]
+
+
+class OverlayManager:
+    """The one native overlay helper of this process: NDJSON commands in, NDJSON events out."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()  # process lifecycle and stdin
+        self._events = threading.Lock()  # what the reader thread shares; never held across I/O
+        self._process: Any = None
+        self._count = 0
+        self._actions: collections.deque[str] = collections.deque(maxlen=32)
+        self.stops = 0  # a request that began before the latest stop must not reopen the overlay
+
+    def _running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def _set_count(self, count: int) -> None:
+        with self._events:
+            self._count = count
+
+    def _read_events(self, process: Any) -> None:
+        try:
+            for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                event, action, count = message.get("event"), message.get("action"), message.get("count")
+                with self._events:
+                    if process is not self._process:
+                        break
+                    if event == "action" and isinstance(action, str) and action:
+                        if action == "clear_annotations":
+                            self._count = 0
+                        self._actions.append(action[:64])
+                    elif event in ("annotated", "cleared") and type(count) is int and count >= 0:
+                        self._count = count
+        except (OSError, ValueError):  # the pipe closed under us
+            pass
+
+    def start_or_ensure(self) -> bool:
+        with self._lock:
+            if self._running():
+                return True
+            self._process = None
+            self._set_count(0)
+            command = _ensure_overlay_binary()
+            if not command:
+                return False
+            try:
+                process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL, text=True, bufsize=1)
+            except OSError as exc:
+                logger.warning("%s: screen overlay did not start (%s)", PLUGIN_ID, type(exc).__name__)
+                return False
+            self._process = process
+            threading.Thread(target=self._read_events, args=(process,), name="glive-overlay",
+                             daemon=True).start()
+            return True
+
+    def _send(self, command: dict[str, Any]) -> bool:
+        try:
+            self._process.stdin.write(json.dumps(command) + "\n")
+            self._process.stdin.flush()
+        except (AttributeError, OSError, ValueError):
+            return False
+        return True
+
+    def _reply(self, ok: bool, *, error: str = "", **extra: Any) -> dict[str, Any]:
+        with self._events:
+            count = self._count
+        out = {"ok": ok, "supported": sys.platform == "darwin", "running": self._running(),
+               "count": count, **extra}
+        if error:
+            out["error"] = error
+        return out
+
+    def update_state(self, body: dict[str, Any], stops: Optional[int] = None) -> dict[str, Any]:
+        """One heartbeat from the call. Returns the notch buttons pressed since the last one."""
+        body = body if isinstance(body, dict) else {}
+        if _as_bool(body.get("active")) is False or _as_bool(body.get("screen_overlay")) is False:
+            self.stop()
+            return self._reply(True, actions=[])
+        if sys.platform != "darwin":
+            return self._reply(False, error=_OVERLAY_UNSUPPORTED, actions=[])
+        command: dict[str, Any] = {"cmd": "state", "active": True}
+        for key, limit in (("bot_name", 60), ("phase", 40), ("source", 64)):
+            if body.get(key) is not None:
+                command[key] = _clean(body[key], limit)
+        for key in ("muted", "sharing", "show_notch"):
+            flag = _as_bool(body.get(key))
+            if flag is not None:
+                command[key] = flag
+        with self._lock:
+            if stops is not None and stops != self.stops:
+                return self._reply(True, actions=[])
+            if not self.start_or_ensure() or not self._send(command):
+                return self._reply(False, error=_OVERLAY_UNAVAILABLE, actions=[])
+            with self._events:
+                # A new drawing may already have replaced what the pill cleared.
+                actions = [action for action in self._actions
+                           if action != "clear_annotations" or self._count == 0]
+                self._actions.clear()
+            return self._reply(True, actions=actions)
+
+    def annotate(self, items: Any, replace: bool = True, source: Any = None,
+                 stops: Optional[int] = None) -> dict[str, Any]:
+        drawn = normalize_annotations(items)
+        if not drawn:
+            raise GeminiApiError(400, "No valid annotations provided.")
+        if sys.platform != "darwin":
+            return self._reply(False, error=_OVERLAY_UNSUPPORTED, drawn=0)
+        command: dict[str, Any] = {"cmd": "annotate", "replace": bool(replace), "items": drawn}
+        if _clean(source, 64):
+            command["source"] = _clean(source, 64)
+        with self._lock:
+            if stops is not None and stops != self.stops:
+                return self._reply(False, error="The call has ended.", drawn=0)
+            if not self.start_or_ensure():
+                return self._reply(False, error=_OVERLAY_UNAVAILABLE, drawn=0)
+            # Set before sending, so the helper's own count is never overwritten by this estimate.
+            with self._events:
+                self._count = len(drawn) if replace else min(_MAX_DRAWN, self._count + len(drawn))
+            if not self._send(command):
+                self._set_count(0)
+                return self._reply(False, error=_OVERLAY_UNAVAILABLE, drawn=0)
+            return self._reply(True, drawn=len(drawn))
+
+    def clear(self) -> dict[str, Any]:
+        with self._lock:
+            self._set_count(0)
+            if self._running():
+                self._send({"cmd": "clear"})
+            return {"ok": True, "count": 0}
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            self.stops += 1
+            process = self._process
+            if process is not None:
+                self._send({"cmd": "quit"})
+                with contextlib.suppress(OSError, ValueError):
+                    process.stdin.close()
+                try:
+                    process.wait(timeout=OVERLAY_QUIT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=OVERLAY_QUIT_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            process.wait(timeout=OVERLAY_QUIT_TIMEOUT)
+            with self._events:
+                self._process = None
+                self._count = 0
+                self._actions.clear()
+            return {"ok": True, "running": False, "count": 0}
+
+
+_overlay = OverlayManager()
+atexit.register(_overlay.stop)  # a gateway shutdown must not leave the overlay on screen
+
+
+def overlay_state(body: Any, profile: Any = None) -> dict[str, Any]:
+    body = dict(body) if isinstance(body, dict) else {}
+    if _as_bool(body.get("active")) is False or _as_bool(body.get("screen_overlay")) is False:
+        return _overlay.update_state(body)
+    stops = _overlay.stops
+    with profile_scope(profile):
+        enabled = load_settings()["screen_overlay"]
+        if enabled and not body.get("bot_name"):
+            body["bot_name"] = _bot_name(profile_home(profile)) or "Hermes"
+    if not enabled:
+        _overlay.stop()
+        return {"ok": False, "supported": sys.platform == "darwin", "running": False, "count": 0,
+                "actions": [], "error": _OVERLAY_DISABLED}
+    return _overlay.update_state(body, stops)
+
+
+def overlay_annotate(body: Any, profile: Any = None) -> dict[str, Any]:
+    body = body if isinstance(body, dict) else {}
+    stops = _overlay.stops
+    if not read_settings(profile)["screen_overlay"]:
+        return {"ok": False, "supported": sys.platform == "darwin", "running": False, "count": 0,
+                "drawn": 0, "error": _OVERLAY_DISABLED}
+    replace = _as_bool(body.get("replace"))
+    return _overlay.annotate(body.get("items"), replace=replace is not False, source=body.get("source"),
+                             stops=stops)
+
+
+def overlay_clear() -> dict[str, Any]:
+    return _overlay.clear()
+
+
+def overlay_stop() -> dict[str, Any]:
+    return _overlay.stop()
+
+
 # ── status ──────────────────────────────────────────────────────────────────────────────────────
 
 def status(profile: Any = None) -> dict[str, Any]:
@@ -1210,7 +1566,7 @@ def status(profile: Any = None) -> dict[str, Any]:
     return {"ok": True, "version": VERSION, "key_found": bool(key), "key_source": source,
             "model": settings["model"], "voice": settings["voice"],
             "proactive_video": settings["proactive_video"], "settings": settings,
-            "screen_capture": capture}
+            "screen_capture": capture, "overlay_supported": sys.platform == "darwin"}
 
 
 def settings_view(profile: Any = None) -> dict[str, Any]:

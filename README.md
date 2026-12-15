@@ -97,6 +97,8 @@ Screen share on macOS uses:
 
 Screen Recording permission is required. No compiled binary ships with the plugin.
 
+On macOS, when **Screen notch & drawing** (`screen_overlay`, on by default) is enabled, starting a call compiles `scripts/screen_overlay.swift` into `bin/screen-overlay` if needed and launches it as a local overlay window, not a daemon (a floating call pill and a drawing canvas that lets clicks pass through). It exits automatically when the call ends and requires no Accessibility permission. If compiling fails, the script runs directly with `swift`.
+
 ### Files read and written
 
 - Profile names, `profile.yaml` display names, and which profiles have this plugin and a key, for the Settings profile switcher.

@@ -1,5 +1,8 @@
 const INLINE_LIVE_SOCKET = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained'
 const INLINE_LIVE_TOOLS = new Set(['ask_hermes', 'steer_hermes', 'cancel_hermes'])
+const INLINE_DRAWING_TOOLS = new Set(['annotate_screen', 'clear_annotations'])
+const OVERLAY_HEARTBEAT_MS = 1500
+const OVERLAY_STATE_KEYS = ['phase', 'muted', 'videoMode', 'screenSource', 'activeDelegation']
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
 const INLINE_LIVE_CAPTION_LIMIT = 600
@@ -144,6 +147,7 @@ function createInlineMicEncoder(inputRate) {
 function createInlineLiveEngine(deps) {
   const {
     rest, rpc, submitToComposer, getFocusedSessionId, getFocusedProfile, createSession, onEvent, notify, onState,
+    overlayState, overlayAnnotate, overlayClear, overlayStop, getBotName,
     WebSocketImpl = globalThis.WebSocket,
     navigatorImpl = globalThis.navigator,
     AudioContextImpl = globalThis.AudioContext ?? globalThis.webkitAudioContext,
@@ -156,6 +160,7 @@ function createInlineLiveEngine(deps) {
   const state = {
     active: false, phase: 'idle', muted: false, videoMode: 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
     screenSource: null, screenSources: { displays: [], windows: [], loading: false, error: null },
+    annotationCount: 0, screenOverlay: true,
     webcamReady: false,
     proactiveVideo: true, rantLock: false, rantBuffer: '', rantWordCount: 0,
     userTranscript: '', modelTranscript: '',
@@ -199,8 +204,105 @@ function createInlineLiveEngine(deps) {
   }
 
   function publish(changes) {
+    const run = live
+    const overlayChanged = run?.overlayTimer != null && OVERLAY_STATE_KEYS.some(key =>
+      Object.hasOwn(changes, key) && changes[key] !== state[key])
     Object.assign(state, changes)
     if (!disposed) onState?.(getState())
+    if (overlayChanged) void syncOverlay(run)
+  }
+
+  function overlaySource() {
+    return state.screenSource?.id || 'display:1'
+  }
+
+  function startOverlay(run) {
+    if (!run.screenOverlay || !overlayState || run.overlayTimer != null) return
+    run.overlayTimer = setIntervalImpl(() => { void syncOverlay(run, false) }, OVERLAY_HEARTBEAT_MS)
+    void syncOverlay(run)
+  }
+
+  function stopOverlay(run) {
+    if (run.overlayUnavailable) return
+    clearIntervalImpl(run.overlayTimer)
+    run.overlayTimer = null
+    if (state.annotationCount) publish({ annotationCount: 0 })
+    try { void Promise.resolve(overlayStop?.()).catch(() => {}) } catch { /* shutdown continues */ }
+  }
+
+  // An older gateway has no overlay routes. Leave the voice call alone and
+  // retry only when a new call starts, even if this call reconnects.
+  function disableUnavailableOverlay(run, timer) {
+    if (live !== run || run.stopping || run.overlayTimer !== timer) return
+    clearIntervalImpl(timer)
+    run.overlayTimer = null
+    run.overlayUnavailable = true
+    run.screenOverlay = false
+    publish({ screenOverlay: false, annotationCount: 0 })
+  }
+
+  async function syncOverlay(run, refresh = true) {
+    const timer = run.overlayTimer
+    if (disposed || live !== run || run.stopping || !run.screenOverlay || timer == null) return
+    if (run.overlaySyncing) {
+      run.overlayDirty ||= refresh
+      return
+    }
+    run.overlaySyncing = true
+    const revision = run.annotationRevision
+    try {
+      const result = await overlayState({
+        active: state.active,
+        bot_name: getBotName?.() || 'Gemini',
+        phase: state.muted ? 'muted' : state.activeDelegation?.status === 'running' ? 'working' : state.phase,
+        muted: state.muted,
+        source: overlaySource(),
+        sharing: state.videoMode === 'screen',
+        show_notch: run.screenOverlay,
+      }, run.profileFields)
+      if (live !== run || run.stopping || run.overlayTimer !== timer) return
+      if (result?.supported === false) return disableUnavailableOverlay(run, timer)
+      if (run.annotationRevision === revision && Number.isFinite(result?.count) && result.count !== state.annotationCount) {
+        publish({ annotationCount: result.count })
+      }
+      if (!result?.ok) return
+      for (const action of Array.isArray(result.actions) ? result.actions : []) {
+        if (run.stopping) break
+        if (action === 'toggle_mute') setMuted(!state.muted)
+        // The pill already cleared its canvas. Never replay a stale clear over a newer drawing.
+        if (action === 'clear_annotations' && run.annotationRevision === revision && result.count !== 0) {
+          void clearAnnotations().catch(() => {})
+        }
+        if (action === 'stop_call') void stop()
+      }
+    } catch (error) {
+      // Transient failures can recover on the next heartbeat.
+      if (Number(error?.status ?? error?.statusCode) === 404 || /\b404\b|\bnot found\b/i.test(error?.message ?? String(error))) {
+        disableUnavailableOverlay(run, timer)
+      }
+    } finally {
+      run.overlaySyncing = false
+      if (run.overlayDirty) {
+        run.overlayDirty = false
+        void syncOverlay(run)
+      }
+    }
+  }
+
+  function publishAnnotationCount(run, count) {
+    if (disposed || live !== run || run.stopping) return
+    run.annotationRevision += 1
+    publish({ annotationCount: count })
+  }
+
+  async function clearAnnotations() {
+    const run = live
+    if (!run || run.stopping) return
+    if (!run.screenOverlay || !overlayClear) throw new Error('Screen overlay is unavailable')
+    const result = await overlayClear()
+    if (result?.ok === false) throw new Error(result.error || 'Could not clear screen annotations')
+    publishAnnotationCount(run, 0)
+    void syncOverlay(run)
   }
 
   function report(message) {
@@ -1049,13 +1151,48 @@ function createInlineLiveEngine(deps) {
     }
   }
 
+  async function handleDrawingTool(connection, call) {
+    const run = connection.run
+    const { id, name, args } = call
+    let response
+    try {
+      if (name === 'clear_annotations') {
+        await clearAnnotations()
+        response = { status: 'cleared', count: 0 }
+      } else {
+        if (!run.screenOverlay || !overlayAnnotate) throw new Error('Screen overlay is unavailable')
+        const result = await overlayAnnotate({
+          items: args?.items,
+          replace: args?.replace !== false,
+          source: overlaySource(),
+        }, run.profileFields)
+        if (!result || result.ok === false) throw new Error(result?.error || 'Screen overlay is unavailable')
+        if (run.screenOverlay) publishAnnotationCount(run, Number(result.count ?? 0))
+        response = { status: 'drawn', count: result.count ?? 0, drawn: result.drawn ?? 0 }
+      }
+    } catch (error) {
+      response = { error: error?.message || String(error) }
+    }
+    if (live === run && !run.stopping) send(connection, { toolResponse: { functionResponses: [{ id, name, response }] } })
+  }
+
   function handleTools(connection, calls) {
     const responses = []
     const fresh = []
+    const run = connection.run
     for (const call of calls) {
       if (!call?.name) continue
+      if (INLINE_DRAWING_TOOLS.has(call.name)) {
+        run.drawingUtterance = utterance
+        if (call.id && run.toolIds.has(call.id)) {
+          responses.push({ id: call.id, name: call.name, response: { status: 'duplicate' } })
+        } else {
+          if (call.id) run.toolIds.add(call.id)
+          void handleDrawingTool(connection, call)
+        }
+        continue
+      }
       const supported = INLINE_LIVE_TOOLS.has(call.name)
-      const run = connection.run
       if (connection.rantLock && connection.activity && !pendingRant) {
         responses.push({ id: call.id, name: call.name, scheduling: 'SILENT', response: { status: 'listening' } })
         continue
@@ -1248,11 +1385,12 @@ function createInlineLiveEngine(deps) {
 
   function settleDirectTurn(run, wasReadback = false) {
     if (asked || pendingRant || submittedUtterance === utterance) return
-    const sessionId = callSession(run)
     const userText = state.rantBuffer.trim()
     let assistantText = (spoken || modelText).trim()
     spoken = modelText = ''
     setBuffer('')
+    if (run.drawingUtterance === utterance) return
+    const sessionId = callSession(run)
     if (wasReadback || matchesReadback(run, contentWords(assistantText))) assistantText = ''
     if (!run.logAllTurns || (!userText && (!assistantText.replace(ACKNOWLEDGEMENT_PREFIX, '') ||
       /^(?:uh|um|hmm|mm-hmm)[.!\s]*$/i.test(assistantText)))) return
@@ -1295,9 +1433,11 @@ function createInlineLiveEngine(deps) {
         const followUp = asked && submittedUtterance === utterance && !readback && Boolean(input.trim())
         const lateInput = turnOpen && asked && !readback && !content.interrupted && !followUp
         const continuingInterruption = run.interruptedTurnTimer != null && run.interruptionHasSpeech
-        const newUtterance = followUp || (!continuingInterruption && utteranceEnded &&
-          !lateInput && !run.finishInputSettle && input.trim())
+        const afterDrawing = run.drawingUtterance === utterance && !asked && !pendingRant && !connection.rantLock
+        const newUtterance = followUp || (afterDrawing && content.interrupted && Boolean(input.trim())) ||
+          (!continuingInterruption && utteranceEnded && !lateInput && !run.finishInputSettle && input.trim())
         if (newUtterance) {
+          if (afterDrawing && state.rantBuffer) setBuffer('')
           recoverInterruptedTurn(run)
           utterance += 1
           // A trailing clause during the tool acknowledgment belongs to the task
@@ -1325,7 +1465,8 @@ function createInlineLiveEngine(deps) {
         run.thinking = false
         // An interruption can carry the last ASR chunk of the cancelled turn.
         // Recover those words even if Gemini never sends a turnComplete.
-        if (!connection.rantLock && run.delegationMode === 'engine_first' && !asked && state.rantBuffer.trim() &&
+        if (!connection.rantLock && run.delegationMode === 'engine_first' && !asked &&
+          run.drawingUtterance !== utterance && state.rantBuffer.trim() &&
           run.interruptedTurnTimer == null) {
           run.interruptionHasSpeech = Boolean(input?.trim())
           const settleMs = run.interruptionHasSpeech ? interruptionDelay(run) : (run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
@@ -1372,7 +1513,7 @@ function createInlineLiveEngine(deps) {
     const unfinished = !content?.inputTranscription?.finished && !/[.!?]\s*$/.test(state.rantBuffer)
     const overlapping = run.overlappingTurn === utterance && !asked && state.rantBuffer.trim()
     const interruptedSpeech = run.interruptedTurnTimer != null && run.interruptionHasSpeech
-    if (complete && unfinished && (overlapping || interruptedSpeech)) {
+    if (complete && unfinished && run.drawingUtterance !== utterance && (overlapping || interruptedSpeech)) {
       // Only the old model turn ended. Finish this sentence after a quiet gap,
       // resetting the timer on each new transcription chunk.
       turnOpen = false
@@ -1418,7 +1559,7 @@ function createInlineLiveEngine(deps) {
 
   function delegateEngineTurn(run) {
     if (run.connection?.rantLock) return false
-    if (asked || pendingRant || submittedUtterance === utterance) return false
+    if (asked || pendingRant || submittedUtterance === utterance || run.drawingUtterance === utterance) return false
     const inFlight = run.submittingTranscript
     const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
     const heard = text.trim()
@@ -1476,7 +1617,8 @@ function createInlineLiveEngine(deps) {
     }
     if (run.connection?.rantLock && !pendingRant && heard) return false
     const eligible = (wordCount(heard) >= 3 || (engineFirst && isExplicitQuestion(heard))) && !isAcknowledgement(heard)
-    const waiting = !interrupted && !asked && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
+    const drawing = run.drawingUtterance === utterance
+    const waiting = !interrupted && !asked && !drawing && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
       eligible
     if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
       // The user asked something and got silence, or spoke over a result being read aloud.
@@ -1490,7 +1632,7 @@ function createInlineLiveEngine(deps) {
         return true
       }
     }
-    if (!wasReadback && !asked && !promiseNudged && heard && detectUnfiredPromise(said)) {
+    if (!wasReadback && !asked && !drawing && !promiseNudged && heard && detectUnfiredPromise(said)) {
       promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
     }
     settleDirectTurn(run, wasReadback)
@@ -1675,6 +1817,7 @@ function createInlineLiveEngine(deps) {
             delegationMode,
             rantLock: effectiveRantLock,
             logAllTurns: result.log_all_turns !== false,
+            screenOverlay: result.overlay_supported === true && result.screen_overlay !== false,
             defaultVideoMode: INLINE_LIVE_VIDEO_MODES.includes(result.default_video_mode) ? result.default_video_mode : 'off',
             runtime: {
               staleTurnMs: ['medium', 'high'].includes(result.thinking_level) ? 20000 : STALE_TURN_MS,
@@ -1708,6 +1851,7 @@ function createInlineLiveEngine(deps) {
         if (live !== run || run.stopping || !properties) return
         const { model, runtime, logAllTurns, defaultVideoMode } = properties
         const previousRuntime = run.runtime
+        const hadOverlay = run.screenOverlay
         const optionsChanged = voice !== run.voice || rantLock !== run.rantLock
         if (voice === run.voice) run.voice = properties.voice
         if (proactivePref === run.proactivePref) run.proactivePref = properties.proactivePref
@@ -1715,15 +1859,21 @@ function createInlineLiveEngine(deps) {
         run.delegationMode = properties.delegationMode
         run.runtime = runtime
         run.logAllTurns = run.allowLogging && logAllTurns
+        run.screenOverlay = properties.screenOverlay && !run.overlayUnavailable
         if (capture?.timer !== undefined && previousRuntime?.videoFps !== runtime.videoFps) scheduleVideoPoll(capture)
         clearTimeoutImpl(run.rotation)
         run.rotation = setTimeoutImpl(() => { rotateWhenQuiet(run) }, 600000)
         publish({
           model, voice: run.voice, videoFps: runtime.videoFps, proactiveVideo: run.proactivePref,
           rantLock: run.rantLock ?? false,
+          screenOverlay: run.screenOverlay,
           phase: run.playing.size ? 'speaking' : run.thinking ? 'thinking' : 'listening',
         })
         if (!previousRuntime && live === run) void setVideoMode(run.videoMode ?? defaultVideoMode)
+        if (run.overlayReady && !run.stopping && hadOverlay !== run.screenOverlay) {
+          if (run.screenOverlay) startOverlay(run)
+          else stopOverlay(run)
+        }
         const proactiveChanged = effectiveProactive !== proactiveFor(run.proactivePref, run.videoMode)
         if (proactiveChanged) run.resumeHandle = ''
         turnOpen = readback = turnInterrupted = false
@@ -2051,6 +2201,7 @@ function createInlineLiveEngine(deps) {
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
+      annotationRevision: 0,
       recentCompletions: new Map(), recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
       voice: voice || undefined,
       proactivePref: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
@@ -2067,6 +2218,7 @@ function createInlineLiveEngine(deps) {
       active: true, phase: 'connecting', elapsedSec: 0, lastError: null,
       shortGaps: 0, playbackInterruptions: 0, reconnects: 0, unconfirmedCorrection: '',
       userTranscript: '', modelTranscript: '',
+      annotationCount: 0, screenOverlay: true,
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactivePref ?? true,
       videoMode: run.videoMode ?? 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
@@ -2087,6 +2239,10 @@ function createInlineLiveEngine(deps) {
     })
     run.starting = Promise.all([mic, connect(run)])
     await run.starting
+    if (live === run && !run.stopping) {
+      run.overlayReady = true
+      startOverlay(run)
+    }
   }
 
   function tasksSettled() {
@@ -2113,6 +2269,7 @@ function createInlineLiveEngine(deps) {
   }
 
   async function stopRun(run) {
+    stopOverlay(run)
     run.skipHistory?.()
     run.finishInputSettle?.()
     clearTimeoutImpl(deliverTimer)
@@ -2153,9 +2310,8 @@ function createInlineLiveEngine(deps) {
     }))
   }
 
-  function toggleMute() {
+  function setMuted(muted) {
     if (disposed) return
-    const muted = !state.muted
     publish({ muted, micLevel: 0 })
     if (muted && live?.connection) live.connection.preRoll = null
     if (muted && live?.connection && !live.connection.rantLock) realtime({ audioStreamEnd: true })
@@ -2180,7 +2336,8 @@ function createInlineLiveEngine(deps) {
   }
 
   return {
-    start, stop, toggleMute, setVoice, setAudioPaused, setVideoMode, sendRant, getState, getStatus, dispose,
+    start, stop, toggleMute: () => setMuted(!state.muted), setVoice, setAudioPaused, setVideoMode, sendRant,
+    getState, getStatus, dispose, clearAnnotations,
     refreshScreenSources, setScreenSource, getWebcamStream,
     setProactiveVideo: enabled => setOption('proactiveVideo', enabled),
     setRantLock: enabled => setOption('rantLock', enabled),

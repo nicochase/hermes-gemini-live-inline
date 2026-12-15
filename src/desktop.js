@@ -50,6 +50,8 @@ const IDLE_STATE = {
   elapsedSec: 0,
   micLevel: 0,
   screenSource: null,
+  annotationCount: 0,
+  screenOverlay: true,
   screenSources: { displays: [], windows: [], loading: false, error: null },
   webcamReady: false
 }
@@ -329,6 +331,10 @@ function withProfile(path, profile) {
   return `${path}${path.includes('?') ? '&' : '?'}profile=${encodeURIComponent(profile)}`
 }
 
+function postScoped(ctx, path, body, profile) {
+  return ctx.rest(withProfile(path, profile), { method: 'POST', body })
+}
+
 // The plugin's list says which bots to show and their state here; the app's list adds display names
 // and stands in when the route is unavailable.
 async function loadProfiles() {
@@ -412,6 +418,10 @@ function getEngine(target = captureTarget()) {
     const { route } = await lease
     return host.requestProfile(route, method, params, timeoutMs, dial)
   }
+  async function postOverlay(path, body, profile) {
+    if (!onCallHost(connection, windowConnection)) throw new Error('The call connection is no longer focused.')
+    return postScoped(pluginCtx, path, body, profile)
+  }
   $callProfile.set(callProfile)
   $callSession.set(pinned)
   void loadProfiles()
@@ -429,6 +439,11 @@ function getEngine(target = captureTarget()) {
       if (!onCallHost(connection, windowConnection)) throw new Error('The call connection is no longer focused.')
       return pluginCtx.rest(withProfile(path, callProfile), opts)
     },
+    overlayState: (body, pf) => postOverlay('/overlay/state', body, pf?.profile || callProfile),
+    overlayAnnotate: (body, pf) => postOverlay('/overlay/annotate', body, pf?.profile || callProfile),
+    overlayClear: () => postOverlay('/overlay/clear', {}),
+    overlayStop: () => postOverlay('/overlay/stop', {}),
+    getBotName: () => botName(callProfile, $profiles.get()),
     rpc,
     getPrimarySessionId: () => host.state.activeSessionId?.get(),
     isSessionBusy: id => Boolean(id && (host.state.busyBySession?.get()?.[id] ||
@@ -1308,6 +1323,10 @@ function LiveStrip() {
               }),
           jsx(Pill, { label: 'Webcam', onClick: () => toggleVideo('webcam'), pressed: state.videoMode === 'webcam' }),
           jsx(Pill, { label: '✦ Proactive', onClick: toggleProactive, pressed: state.proactiveVideo }),
+          state.annotationCount > 0 ? jsx(Pill, {
+            label: `Clear drawings (${state.annotationCount})`,
+            onClick: () => whenLive(live => live.clearAnnotations())
+          }) : null,
           jsx('button', {
             'aria-expanded': voicePickerOpen,
             className: 'gli-pill',
@@ -1403,6 +1422,7 @@ const SETTING_DEFAULTS = {
   google_search: false,
   instructions: '',
   proactive_video: true,
+  screen_overlay: true,
   default_video_mode: 'off',
   video_fps: 1,
   screen_max_width: 1280,
@@ -1422,6 +1442,7 @@ const SETTING_LABELS = {
   google_search: 'Google Search grounding',
   instructions: 'Voice instructions',
   proactive_video: 'Proactive video',
+  screen_overlay: 'Screen notch & drawing',
   default_video_mode: 'Default video on call start',
   video_fps: 'Video frame rate',
   screen_max_width: 'Screen resolution',
@@ -2093,6 +2114,12 @@ function SettingsPage() {
             label: 'Proactive video',
             onChange: value => set('proactive_video', value)
           }, 'proactive'),
+          jsx(Toggle, {
+            checked: form.screen_overlay,
+            hint: 'Show the floating call pill and let Gemini draw arrows, highlights, and labels on your shared screen (macOS).',
+            label: 'Screen notch & drawing',
+            onChange: value => set('screen_overlay', value)
+          }, 'screen-overlay'),
           jsx(Choice, {
             label: 'Default video on call start',
             onChange: value => set('default_video_mode', value),
@@ -2163,6 +2190,7 @@ function SettingsPage() {
 
 const QUICK_SWITCHES = [
   ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
+  ['screen_overlay', 'Screen notch & drawing', 'Show the call pill and allow drawings on your shared screen'],
   ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
   ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
 ]
@@ -2434,7 +2462,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.5' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.6' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

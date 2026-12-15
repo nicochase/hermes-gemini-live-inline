@@ -4,3 +4,4 @@ __pycache__/
 .DS_Store
 .env
 bin/list-sources
+bin/screen-overlay
