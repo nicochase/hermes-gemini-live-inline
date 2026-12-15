@@ -97,7 +97,11 @@ Screen share on macOS uses:
 
 Screen Recording permission is required. No compiled binary ships with the plugin.
 
-On macOS, when **Screen notch & drawing** (`screen_overlay`, on by default) is enabled, starting a call compiles `scripts/screen_overlay.swift` into `bin/screen-overlay` if needed and launches it as a local overlay window, not a daemon (a floating call pill and a drawing canvas that lets clicks pass through). It exits automatically when the call ends and requires no Accessibility permission. If compiling fails, the script runs directly with `swift`.
+On macOS, when **Screen notch & drawing** (`screen_overlay`, on by default) is enabled, starting a call compiles `scripts/screen_overlay.swift` into `bin/screen-overlay` if needed and launches it as a local overlay window, not a daemon (a floating call pill and a drawing canvas that lets clicks pass through). It exits automatically when the call ends, and the notch and drawing need no Accessibility permission. If compiling fails, the script runs directly with `swift`.
+
+**Desktop Control (Skydive mode)** (`desktop_control`) is optional and off by default. With macOS Accessibility permission, Gemini can click, type, scroll and open apps on the shared screen through the Swift helper. This applies even in engine-first mode. Hermes still handles shell commands, code, files, data and agent tasks.
+
+The floating pill stays visible during control. Move the pointer after Gemini moves it, or click to pause. While an approval is pending you can move and click freely to choose **Allow** or **Deny** on the pill or in the call strip. **Press Escape twice for an emergency stop**, including during approval. An expired or changed action needs fresh approval. The plugin checks descriptions and keys for actions such as sending, deleting or buying. It can miss risky actions, so watch the screen while it works.
 
 ### Files read and written
 

@@ -160,6 +160,7 @@ function harness(t, overrides = {}) {
     overlayAnnotate: overrides.overlayAnnotate,
     overlayClear: overrides.overlayClear,
     overlayStop: overrides.overlayStop,
+    overlayAction: overrides.overlayAction,
     getBotName: overrides.getBotName,
     navigatorImpl: overrides.navigatorImpl ?? { mediaDevices: { getUserMedia: async options => {
       mediaOptions.push(options)
@@ -214,11 +215,373 @@ function clientTexts(socket) {
 }
 
 const overlaySession = { token: 'test-fixture', screen_overlay: true, overlay_supported: true }
+const skydiveSession = { ...overlaySession, desktop_control: true, accessibility_granted: true }
 const drawingItems = [{ kind: 'arrow', from: [200, 300], to: [400, 500] }]
 
 function toolResponses(socket) {
   return socket.frames.flatMap(frame => frame.toolResponse?.functionResponses ?? [])
 }
+
+test('desktop_action stays local in engine-first mode and sends a fresh frame after 180 ms', async t => {
+  const actions = [], composer = []
+  let polls = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? { ...skydiveSession, delegation_mode: 'engine_first' } :
+      path === defaultWindowFrame ? { ok: true, data: ++polls === 1 ? '/9j/2Q==' : 'ZnJlc2g=' } : undefined,
+    getFocusedProfile: () => 'assistant',
+    submitToComposer: (...args) => { composer.push(args); return true },
+    overlayAction: async (...args) => { actions.push(args); return { ok: true, kind: 'click' } },
+  })
+  await h.engine.start()
+  await h.engine.setScreenSource({ id: 'window:78274' })
+  assert.equal(h.engine.getState().desktopControl, true)
+  assert.equal(h.engine.getState().accessibilityGranted, true)
+  h.input('Could you click the sidebar?')
+  h.tool('desktop_action', { kind: 'click', x: 200, y: 500, approved: true, source: 'display:2' }, 'click')
+  h.socket.message({ serverContent: { outputTranscription: { text: "I'll take care of it." }, turnComplete: true } })
+  await h.advance(179)
+  assert.deepEqual(actions, [[{ kind: 'click', x: 200, y: 500, approved: false, source: 'window:78274' }, { profile: 'assistant' }]])
+  assert.deepEqual(toolResponses(h.socket), [{ name: 'desktop_action', id: 'click', response: { status: 'executed', kind: 'click' } }])
+  assert.equal(polls, 1)
+  await h.advance(1)
+  assert.equal(polls, 2)
+  assert.deepEqual(h.socket.frames.at(-1), { realtimeInput: { video: { data: 'ZnJlc2g=', mimeType: 'image/jpeg' } } })
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(composer, [])
+  assert.deepEqual(clientTexts(h.socket), [])
+  assert.equal(h.creates, 0)
+  assert.equal(h.engine.getState().activeDelegation, null)
+  assert.equal(h.engine.getState().rantBuffer, '')
+})
+
+test('post-action frames coalesce, wait for an in-flight capture, and cancel on shutdown', async t => {
+  const first = deferred()
+  let polls = 0, stops = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession :
+      path === defaultScreenFrame && ++polls === 1 ? first.promise : undefined,
+    overlayAction: async () => ({ ok: true }),
+    overlayStop: () => { stops += 1 },
+  })
+  await h.engine.start({ videoMode: 'screen' })
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'first')
+  await h.advance(80)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'second')
+  await h.advance(100)
+  assert.equal(polls, 1)
+  assert.equal([...h.timers.values()].filter(timer => timer.delay === 180).length, 1)
+  await h.advance(80)
+  assert.equal(polls, 1)
+  first.resolve({ ok: true, data: '/9j/2Q==' })
+  await settle()
+  assert.equal(polls, 2)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'third')
+  await settle()
+  assert.ok([...h.timers.values()].some(timer => timer.delay === 180))
+  await h.engine.stop()
+  assert.equal(stops, 1)
+  assert.equal([...h.timers.values()].some(timer => timer.delay === 180), false)
+  assert.equal(h.engine.getState().desktopControl, false)
+  assert.equal(h.engine.getState().controlPaused, false)
+  assert.equal(h.engine.getState().pendingApproval, null)
+  await h.advance(200)
+  assert.equal(polls, 2)
+})
+
+test('pending desktop actions sync to the pill and execute only on Allow with their original source and ID', async t => {
+  const actions = [], syncs = []
+  const action = { kind: 'hotkey', keys: ['cmd', 'q'], confirm: true }
+  const summary = 'Quit the current app'
+  let approval = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession : undefined,
+    getFocusedProfile: () => 'assistant',
+    overlayState: async body => { syncs.push(body); return { ok: true } },
+    overlayAction: async (body, pf) => {
+      actions.push({ body, pf })
+      if (body.approved) {
+        assert.equal(body.approval_id, 'approval-1')
+        return { ok: true, kind: action.kind }
+      }
+      return { ok: false, needs_confirmation: true, approval_id: `approval-${++approval}`, summary, action }
+    },
+  })
+  await h.engine.start({ videoMode: 'screen' })
+  h.tool('desktop_action', { ...action, confirm: false }, 'quit')
+  await settle()
+  assert.deepEqual(h.engine.getState().pendingApproval, { id: 'approval-1', summary, action, source: 'display:1' })
+  assert.deepEqual(syncs.at(-1).pending_approval, { id: 'approval-1', summary })
+  assert.deepEqual(toolResponses(h.socket).at(-1).response, { status: 'needs_confirmation', approval_id: 'approval-1', summary,
+    instruction: 'Ask the user to click Allow on the top pill or confirm.' })
+  const pollCount = () => h.requests.filter(({ path }) => path.startsWith('/screen-frame')).length
+  await h.engine.setScreenSource({ id: 'window:78274' })
+  const before = pollCount()
+  const result = h.engine.approvePendingAction(true)
+  assert.equal(h.engine.getState().pendingApproval, null)
+  assert.equal(syncs.at(-1).pending_approval, null)
+  assert.deepEqual(await result, { ok: true, kind: 'hotkey' })
+  assert.deepEqual(actions.at(-1), { body: { ...action, approved: true, approval_id: 'approval-1', source: 'display:1' },
+    pf: { profile: 'assistant' } })
+  assert.deepEqual(clientTexts(h.socket), [`[User approved and executed: ${summary}]`])
+  await h.advance(180)
+  assert.equal(pollCount(), before + 1)
+
+  h.tool('desktop_action', action, 'denied')
+  await settle()
+  assert.deepEqual(await h.engine.approvePendingAction(false), { ok: true, approved: false })
+  assert.equal(h.engine.getState().pendingApproval, null)
+  assert.equal(actions.length, 3)
+  assert.equal(clientTexts(h.socket).at(-1), '[Action denied by user — do not retry it.]')
+})
+
+test('overlay approval events apply to their matching prompt and execute once', async t => {
+  let choice, executed = 0
+  const action = { kind: 'click', x: 200, y: 500, confirm: true }
+  const h = harness(t, {
+    rest: path => path === '/session' ? { ...skydiveSession, screen_overlay: false } : undefined,
+    overlayState: async body => {
+      assert.equal(body.control_enabled && body.show_notch, true)
+      const decision = choice
+      choice = null
+      return { ok: true, ...decision }
+    },
+    overlayAction: async body => {
+      if (body.approved) { executed += 1; return { ok: true } }
+      return { needs_confirmation: true, approval_id: 'current', summary: 'Click the button' }
+    },
+  })
+  await h.engine.start()
+  h.tool('desktop_action', action)
+  await settle()
+  choice = { actions: ['approve_action'], approval_events: [{ action: 'approve_action', approval_id: 'stale' }] }
+  await h.advance(1500)
+  assert.equal(executed, 0)
+  assert.equal(h.engine.getState().pendingApproval.id, 'current')
+  choice = { actions: ['approve_action'], approval_events: [{ action: 'approve_action', approval_id: 'current' }] }
+  await h.advance(1500)
+  assert.equal(executed, 1)
+  assert.equal(h.engine.getState().pendingApproval, null)
+})
+
+test('expired Allow re-prompts both surfaces and only a fresh decision can run the updated action', async t => {
+  const syncs = [], actions = []
+  const original = { kind: 'click', x: 200, y: 500, confirm: true }
+  const changed = { ...original, y: 600 }
+  let choice
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession : undefined,
+    overlayState: async body => {
+      syncs.push(body)
+      const reply = { ok: true, ...choice }
+      choice = null
+      return reply
+    },
+    overlayAction: async body => {
+      actions.push(body)
+      if (!body.approved) return { needs_confirmation: true, approval_id: 'old', summary: 'First' }
+      if (body.approval_id === 'old') {
+        return { ok: false, needs_confirmation: true, approval_id: 'fresh', summary: 'Changed', action: changed }
+      }
+      return { ok: true }
+    },
+  })
+  await h.engine.start({ videoMode: 'screen' })
+  h.tool('desktop_action', original)
+  await settle()
+  await h.engine.setScreenSource({ id: 'window:78274' })
+  await h.engine.approvePendingAction(true)
+  await settle()
+  assert.deepEqual(h.engine.getState().pendingApproval,
+    { id: 'fresh', summary: 'Changed', action: changed, source: 'display:1' })
+  assert.deepEqual(syncs.at(-1).pending_approval, { id: 'fresh', summary: 'Changed' })
+  assert.deepEqual(clientTexts(h.socket), [])
+  choice = { actions: ['approve_action'], approval_events: [{ action: 'approve_action', approval_id: 'old' }] }
+  await h.advance(1500)
+  assert.equal(actions.length, 2)
+  choice = { actions: ['approve_action'], approval_events: [{ action: 'approve_action', id: 'fresh' }] }
+  await h.advance(1500)
+  assert.equal(actions.length, 3)
+  assert.deepEqual(actions.at(-1), { ...changed, source: 'display:1', approved: true, approval_id: 'fresh' })
+  assert.equal(h.engine.getState().pendingApproval, null)
+  assert.deepEqual(clientTexts(h.socket), ['[User approved and executed: Changed]'])
+})
+
+for (const supersededBy of ['emergency stop', 'newer denial']) {
+  test('late approval retry cannot re-prompt after ' + supersededBy, async t => {
+    const retry = deferred(), events = []
+    const h = harness(t, {
+      rest: path => path === '/session' ? skydiveSession : undefined,
+      overlayState: async () => {
+        const approval_events = events.splice(0)
+        return { ok: true, approval_events, actions: approval_events.map(event => event.action) }
+      },
+      overlayAction: async body => body.approved ? retry.promise :
+        { needs_confirmation: true, approval_id: body.label, summary: body.label },
+    })
+    await h.engine.start()
+    const action = { kind: 'click', x: 100, y: 200, confirm: true }
+    h.tool('desktop_action', { ...action, label: 'first' }, 'first')
+    await settle()
+    const result = h.engine.approvePendingAction(true)
+    if (supersededBy === 'emergency stop') {
+      events.push({ action: 'emergency_stop' })
+      await h.advance(1500)
+      h.engine.resumeControl()
+    } else {
+      h.tool('desktop_action', { ...action, label: 'second' }, 'second')
+      await settle()
+      events.push({ action: 'deny_action', approval_id: 'second' })
+      await h.advance(1500)
+      assert.deepEqual(clientTexts(h.socket), ['[Action denied by user — do not retry it.]'])
+    }
+    retry.resolve({ ok: false, needs_confirmation: true, approval_id: 'late', summary: 'Too late' })
+    await result
+    assert.equal(h.engine.getState().pendingApproval, null)
+  })
+}
+
+test('mouse takeover and emergency stop prevent desktop actions until the user resumes', async t => {
+  const actions = [], syncs = []
+  let count = 0, approvals = 0, executions = 0
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession : undefined,
+    overlayState: async body => { syncs.push(body); return { ok: true, count, actions: actions.splice(0) } },
+    overlayAnnotate: async () => ({ ok: true, count: count = 2, drawn: 2 }),
+    overlayAction: async ({ confirm }) => confirm
+      ? { needs_confirmation: true, approval_id: `approval-${++approvals}`, summary: 'Click the button' }
+      : { ok: ++executions > 0 },
+  })
+  await h.engine.start()
+  h.tool('annotate_screen', { items: drawingItems })
+  h.tool('desktop_action', { kind: 'click', x: 200, y: 500, confirm: true }, 'approval')
+  await settle()
+  assert.equal(h.engine.getState().annotationCount, 2)
+  assert.equal(h.engine.getState().pendingApproval.id, 'approval-1')
+  actions.push('user_took_control')
+  await h.advance(1500)
+  assert.equal(syncs.at(-1).control_paused, true)
+  assert.match(clientTexts(h.socket).at(-1), /user moved their mouse/)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'paused')
+  await settle()
+  assert.equal(toolResponses(h.socket).at(-1).response.status, 'paused')
+  assert.equal(executions, 0)
+
+  count = 0
+  actions.push('approve_action', 'emergency_stop')
+  await h.advance(1500)
+  const state = h.engine.getState()
+  assert.equal(state.controlPaused, true)
+  assert.equal(state.annotationCount, 0)
+  assert.equal(state.pendingApproval, null)
+  assert.equal(syncs.at(-1).pending_approval, null)
+  assert.match(clientTexts(h.socket).at(-1), /Emergency stop/)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'stopped')
+  await settle()
+  assert.equal(toolResponses(h.socket).at(-1).response.status, 'paused')
+  assert.equal(executions, 0)
+  actions.push('resume_control')
+  await h.advance(1500)
+  assert.equal(syncs.at(-1).control_paused, false)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 }, 'resumed')
+  await settle()
+  assert.equal(toolResponses(h.socket).at(-1).response.status, 'executed')
+  assert.equal(executions, 1)
+})
+
+test('Skydive polls at 2 fps while active and restores the saved rate when paused or disabled', async t => {
+  let enabled = true
+  const h = harness(t, { rest: path => path === '/session'
+    ? { ...skydiveSession, desktop_control: enabled, video_fps: 0.5 } : undefined })
+  const polls = () => h.requests.filter(request => request.path === defaultScreenFrame).length
+  await h.engine.start({ videoMode: 'screen' })
+  await h.advance(499)
+  assert.equal(polls(), 1)
+  await h.advance(1)
+  assert.equal(polls(), 2)
+  h.engine.pauseControl()
+  await h.advance(1999)
+  assert.equal(polls(), 2)
+  await h.advance(1)
+  assert.equal(polls(), 3)
+  h.engine.resumeControl()
+  await h.advance(500)
+  assert.equal(polls(), 4)
+
+  h.socket.message({ sessionResumptionUpdate: { newHandle: 'previous-settings' } })
+  enabled = false
+  await h.engine.refreshDesktopControl(false)
+  assert.equal(h.engine.getState().desktopControl, false)
+  assert.equal(h.requests.filter(request => request.path === '/session').at(-1).opts.body.resume_handle, '')
+  await h.advance(1999)
+  assert.equal(polls(), 4)
+  await h.advance(1)
+  assert.equal(polls(), 5)
+  enabled = true
+  await h.engine.refreshDesktopControl(true)
+  assert.equal(h.engine.getState().desktopControl, true)
+  await h.advance(500)
+  assert.equal(polls(), 6)
+})
+
+test('desktop action refusals update accessibility and pause state and keep the call active', async t => {
+  const replies = [{ ok: false, code: 'no_accessibility' }, { ok: false, code: 'paused' }, new Error('Action unavailable')]
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession : undefined,
+    overlayAction: async () => {
+      const reply = replies.shift()
+      if (reply instanceof Error) throw reply
+      return reply
+    },
+  })
+  await h.engine.start()
+  const action = { kind: 'click', x: 200, y: 500 }
+  h.tool('desktop_action', action, 'permission')
+  await settle()
+  assert.deepEqual(toolResponses(h.socket).at(-1).response, { status: 'no_accessibility', error: 'macOS Accessibility permission is needed.' })
+  assert.equal(h.engine.getState().accessibilityGranted, false)
+  h.tool('desktop_action', action, 'paused')
+  await settle()
+  assert.deepEqual(toolResponses(h.socket).at(-1).response, { status: 'paused', error: 'User took control.' })
+  assert.equal(h.engine.getState().controlPaused, true)
+  h.engine.resumeControl()
+  h.tool('desktop_action', action, 'unavailable')
+  await settle()
+  assert.deepEqual(toolResponses(h.socket).at(-1).response, { error: 'Action unavailable' })
+  assert.equal(h.engine.getState().active, true)
+})
+
+test('unsupported desktop control refuses actions even when enabled in the profile', async t => {
+  const h = harness(t, {
+    rest: path => path === '/session' ? { ...skydiveSession, overlay_supported: false } : undefined,
+    overlayAction: async () => assert.fail('desktop control was unavailable'),
+  })
+  await h.engine.start()
+  assert.equal(h.engine.getState().desktopControl, false)
+  h.tool('desktop_action', { kind: 'scroll', dy: 20 })
+  await settle()
+  assert.deepEqual(toolResponses(h.socket).at(-1).response,
+    { status: 'disabled', error: 'Desktop control (Skydive mode) is off.' })
+})
+
+test('an in-flight desktop action cannot reopen an approval after emergency stop', async t => {
+  const confirmation = deferred()
+  const actions = []
+  const h = harness(t, {
+    rest: path => path === '/session' ? skydiveSession : undefined,
+    overlayState: async () => ({ ok: true, actions: actions.splice(0) }),
+    overlayAction: () => confirmation.promise,
+  })
+  await h.engine.start()
+  h.tool('desktop_action', { kind: 'click', x: 200, y: 500, confirm: true })
+  actions.push('emergency_stop')
+  await h.advance(1500)
+  assert.equal(h.engine.getState().controlPaused, true)
+  h.engine.resumeControl()
+  confirmation.resolve({ needs_confirmation: true, approval_id: 'stale', summary: 'Click the button' })
+  await settle()
+  assert.equal(h.engine.getState().pendingApproval, null)
+  assert.equal(toolResponses(h.socket).at(-1).response.status, 'paused')
+})
 
 for (const delegationMode of ['engine_first', 'balanced']) {
   test(`a screen-pointing turn stays local in ${delegationMode} mode`, async t => {
@@ -424,6 +787,7 @@ test('the notch receives call state changes and dispatches heartbeat actions', a
   assert.deepEqual(syncs, [{ body: {
     active: true, bot_name: 'Demo Assistant', phase: 'listening', muted: false,
     source: 'display:1', sharing: false, show_notch: true,
+    control_enabled: false, control_paused: false, pending_approval: null,
   }, profile: { profile: 'assistant' } }])
   h.socket.onclose()
   await settle()

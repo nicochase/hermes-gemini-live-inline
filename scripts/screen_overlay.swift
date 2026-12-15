@@ -1,15 +1,29 @@
 // Floating call pill plus a click-through annotation layer over the shared screen or window.
 // core.py drives it with newline-delimited JSON on stdin and reads JSON events from stdout.
-// Build: swiftc -O -framework AppKit -framework CoreGraphics -framework QuartzCore scripts/screen_overlay.swift -o bin/screen-overlay
+// Build: swiftc -O -framework AppKit -framework CoreGraphics -framework QuartzCore -framework ApplicationServices scripts/screen_overlay.swift -o bin/screen-overlay
 //
-// Commands:  {"cmd":"state","bot_name":"Agent","phase":"listening","muted":false,"source":"display:1","sharing":true,"show_notch":true}
+// Commands:  {"cmd":"state","bot_name":"Agent","phase":"listening","muted":false,"source":"display:1","sharing":true,"show_notch":true,
+//             "control_enabled":false,"control_paused":false,"pending_approval":{"id":"a1","summary":"Send email"}|null}
 //            {"cmd":"annotate","source":"display:1","replace":true,"items":[{"kind":"circle","box":[ymin,xmin,ymax,xmax],"label":"Click here","color":"cyan","ttl_sec":0}]}
+//            {"cmd":"action","action_id":"act-1","kind":"click|double_click|right_click|move|drag|scroll|type_text|hotkey|open_app",
+//             "y":500,"x":500,"to_y":600,"to_x":700,"dx":0,"dy":-400,"text":"hello","keys":["cmd","l"],"app":"Safari",
+//             "source":"display:1","label":"Click Search"}
 //            {"cmd":"clear"}  {"cmd":"ping"}  {"cmd":"quit"}
 // Events:    {"event":"ready"}  {"event":"annotated","count":N}  {"event":"cleared","count":0}
 //            {"event":"action","action":"toggle_mute"|"clear_annotations"|"stop_call"}
-// Coordinates in annotations are normalized 0 to 1000 over the shared target, origin top left.
+//            {"event":"action","action":"pause_control"|"resume_control"|"user_took_control"|"emergency_stop"}
+//            {"event":"action","action":"approve_action"|"deny_action","approval_id":"a1"}
+//            {"event":"action_result","action_id":"act-1","ok":true,"kind":"click"}
+//            {"event":"action_result","action_id":"act-1","ok":false,"code":"disabled|paused|no_accessibility|no_target|bad_request|failed","error":"..."}
+// Coordinates in annotations and actions are normalized 0 to 1000 over the shared target, origin top left.
 // The process exits on stdin EOF, on quit, and after 45 seconds without any command.
+//
+// Skydive safety: desktop control runs only while control_enabled is true and control_paused is false.
+// Human pointer input pauses control except while answering an approval. Double Escape remains an
+// emergency stop during approvals. A pause raised here holds until the parent confirms it with
+// control_paused true or the user presses Resume, so a stale state heartbeat can never resume control.
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import QuartzCore
@@ -19,6 +33,43 @@ let maxItems = 20
 let notchHeight: CGFloat = 38
 let notchMinWidth: CGFloat = 240
 let notchMaxWidth: CGFloat = 340
+let notchControlMaxWidth: CGFloat = 460
+let approvalHeight: CGFloat = 34
+let approvalGap: CGFloat = 6
+
+/// Stamped on every synthetic CGEvent ("HERM") so the override monitors can tell them from the human.
+let SYNTHETIC_TAG: Int64 = 0x4845524D
+let syntheticGrace: TimeInterval = 0.28
+let humanMoveThreshold: CGFloat = 16
+let escapeDoubleTap: TimeInterval = 0.45
+let cursorIdleFade: TimeInterval = 4
+let cursorFadeDuration: TimeInterval = 0.4
+let rippleDuration: TimeInterval = 0.4
+let maxTypeLength = 2000
+
+/// US ANSI virtual key codes for hotkeys.
+let keyCodes: [String: UInt16] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12,
+    "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
+    "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34,
+    "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46,
+    ".": 47, "`": 50,
+    "enter": 36, "return": 36, "tab": 48, "space": 49, "esc": 53, "escape": 53,
+    "backspace": 51, "delete": 51, "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116,
+    "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101,
+    "f10": 109, "f11": 103, "f12": 111,
+]
+
+func modifierKey(_ name: String) -> (CGEventFlags, CGKeyCode)? {
+    switch name {
+    case "cmd", "command", "meta": return (.maskCommand, 55)
+    case "ctrl", "control": return (.maskControl, 59)
+    case "alt", "option", "opt": return (.maskAlternate, 58)
+    case "shift": return (.maskShift, 56)
+    default: return nil
+    }
+}
 
 let paletteHex: [String: UInt32] = [
     "cyan": 0x38bdf8, "emerald": 0x34d399, "amber": 0xfbbf24,
@@ -49,6 +100,17 @@ func clamp1000(_ v: Double) -> Double { min(1000, max(0, v)) }
 
 func emit(_ line: String) {
     try? FileHandle.standardOutput.write(contentsOf: Data((line + "\n").utf8))
+}
+
+func emitJSON(_ object: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]),
+          let line = String(data: data, encoding: .utf8)
+    else { return }
+    emit(line)
+}
+
+func truncated(_ text: String, _ limit: Int) -> String {
+    text.count > limit ? String(text.prefix(limit - 1)) + "…" : text
 }
 
 // MARK: Geometry
@@ -194,11 +256,18 @@ final class PillButton: NSButton {
     @objc private func fire() { onClick?() }
 }
 
+enum ControlMode: Equatable {
+    case off
+    case active
+    case paused(String)  // short reason note, may be empty
+}
+
 final class NotchView: NSView {
     let dot = CALayer()
     let halo = CALayer()
     let label = NSTextField(labelWithString: "")
     let clearButton = PillButton(symbol: "eraser.fill", fallback: "sparkles", tooltip: "Clear drawings")
+    let controlButton = PillButton(symbol: "pause.fill", fallback: "pause", tooltip: "Pause control")
     let muteButton = PillButton(symbol: "mic.fill", fallback: "mic", tooltip: "Mute")
     let endButton = PillButton(symbol: "phone.down.fill", fallback: "xmark", tooltip: "End call")
     private var pulsing = false
@@ -225,7 +294,8 @@ final class NotchView: NSView {
         endButton.contentTintColor = .white
         muteButton.contentTintColor = NSColor(white: 1, alpha: 0.92)
         clearButton.contentTintColor = NSColor(white: 1, alpha: 0.92)
-        [clearButton, muteButton, endButton].forEach(addSubview)
+        controlButton.isHidden = true
+        [clearButton, controlButton, muteButton, endButton].forEach(addSubview)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -234,15 +304,44 @@ final class NotchView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Applies the content and returns the pill width it wants.
-    func configure(name: String, phase: String, color: UInt32, pulse: Bool, muted: Bool, count: Int) -> CGFloat {
+    func configure(name: String, phase: String, color: UInt32, pulse: Bool, muted: Bool, count: Int,
+                   control: ControlMode = .off) -> CGFloat {
         let shortName = name.count > 14 ? String(name.prefix(13)) + "…" : name
+        let separator: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .regular), .foregroundColor: NSColor(white: 1, alpha: 0.45)]
         let text = NSMutableAttributedString(string: shortName, attributes: [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .bold), .foregroundColor: NSColor.white])
-        text.append(NSAttributedString(string: " · ", attributes: [
-            .font: NSFont.systemFont(ofSize: 12.5, weight: .regular), .foregroundColor: NSColor(white: 1, alpha: 0.45)]))
+        text.append(NSAttributedString(string: " · ", attributes: separator))
         text.append(NSAttributedString(string: phase, attributes: [
             .font: NSFont.systemFont(ofSize: 12.5, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.8)]))
+        switch control {
+        case .off: break
+        case .active:
+            text.append(NSAttributedString(string: " · ", attributes: separator))
+            text.append(NSAttributedString(string: "● Controlling", attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: rgb(0x38bdf8)]))
+        case .paused(let note):
+            text.append(NSAttributedString(string: " · ", attributes: separator))
+            text.append(NSAttributedString(string: note.isEmpty ? "Paused" : "Paused · \(note)", attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold), .foregroundColor: rgb(0xfbbf24)]))
+        }
         label.attributedStringValue = text
+
+        controlButton.isHidden = control == .off
+        if control == .active {
+            controlButton.setSymbol("pause.fill", fallback: "pause")
+            controlButton.toolTip = "Pause control"
+            controlButton.contentTintColor = rgb(0x38bdf8)
+            controlButton.baseColor = rgb(0x38bdf8, 0.2)
+            controlButton.hoverColor = rgb(0x38bdf8, 0.36)
+        } else if control != .off {
+            controlButton.setSymbol("play.fill", fallback: "play")
+            controlButton.toolTip = "Resume control"
+            controlButton.contentTintColor = rgb(0xfbbf24)
+            controlButton.baseColor = rgb(0xfbbf24, 0.22)
+            controlButton.hoverColor = rgb(0xfbbf24, 0.4)
+        }
+        controlButton.setAccessibilityLabel(controlButton.toolTip)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -269,7 +368,7 @@ final class NotchView: NSView {
 
         let labelWidth = ceil(label.attributedStringValue.size().width) + 4
         let total = 31 + labelWidth + 12 + buttonsWidth() + 5
-        return min(notchMaxWidth, max(notchMinWidth, total))
+        return min(control == .off ? notchMaxWidth : notchControlMaxWidth, max(notchMinWidth, total))
     }
 
     private func clearWidth() -> CGFloat {
@@ -279,7 +378,7 @@ final class NotchView: NSView {
 
     private func buttonsWidth() -> CGFloat {
         let clear = clearWidth()
-        return 28 + 5 + 28 + (clear > 0 ? clear + 5 : 0)
+        return 28 + 5 + 28 + (controlButton.isHidden ? 0 : 28 + 5) + (clear > 0 ? clear + 5 : 0)
     }
 
     override func layout() {
@@ -289,6 +388,10 @@ final class NotchView: NSView {
         endButton.frame = NSRect(x: x, y: y, width: size, height: size)
         x -= 5 + size
         muteButton.frame = NSRect(x: x, y: y, width: size, height: size)
+        if !controlButton.isHidden {
+            x -= 5 + size
+            controlButton.frame = NSRect(x: x, y: y, width: size, height: size)
+        }
         let clear = clearWidth()
         if clear > 0 {
             x -= 5 + clear
@@ -333,8 +436,93 @@ final class NotchView: NSView {
     }
 }
 
+/// Compact strip attached under the pill while an action waits for the user's go.
+final class ApprovalView: NSView {
+    let label = NSTextField(labelWithString: "")
+    let allowButton = PillButton(symbol: "checkmark", fallback: "checkmark.circle", tooltip: "Allow")
+    let denyButton = PillButton(symbol: "xmark", fallback: "xmark.circle", tooltip: "Deny")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = rgb(0x0f1117, 0.95).cgColor
+        layer?.borderColor = rgb(0xfbbf24, 0.45).cgColor
+        layer?.borderWidth = 1
+        layer?.cornerRadius = approvalHeight / 2
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.cell?.truncatesLastVisibleLine = true
+        addSubview(label)
+        style(allowButton, title: "Allow", color: 0x10b981)
+        style(denyButton, title: "Deny", color: 0xf43f5e)
+        [allowButton, denyButton].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    private func style(_ button: PillButton, title: String, color: UInt32) {
+        button.imagePosition = .imageLeading
+        button.contentTintColor = .white
+        button.baseColor = rgb(color, 0.86)
+        button.hoverColor = rgb(color, 1)
+        button.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: NSColor.white])
+    }
+
+    private func buttonWidth(_ button: PillButton) -> CGFloat { ceil(button.attributedTitle.size().width) + 38 }
+
+    /// Applies the summary and returns the strip width it wants.
+    func configure(summary: String) -> CGFloat {
+        let text = NSMutableAttributedString(string: "Approve? ", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .bold), .foregroundColor: rgb(0xfbbf24)])
+        text.append(NSAttributedString(string: summary, attributes: [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium), .foregroundColor: NSColor(white: 1, alpha: 0.92)]))
+        label.attributedStringValue = text
+        let labelWidth = min(300, ceil(text.size().width) + 4)
+        let total = 14 + labelWidth + 10 + buttonWidth(allowButton) + 5 + buttonWidth(denyButton) + 4
+        return min(480, max(260, total))
+    }
+
+    override func layout() {
+        super.layout()
+        let h = bounds.height, size: CGFloat = 26, y = (h - size) / 2
+        let deny = buttonWidth(denyButton), allow = buttonWidth(allowButton)
+        denyButton.frame = NSRect(x: bounds.width - 4 - deny, y: y, width: deny, height: size)
+        allowButton.frame = NSRect(x: denyButton.frame.minX - 5 - allow, y: y, width: allow, height: size)
+        let labelHeight = ceil(label.intrinsicContentSize.height)
+        label.frame = NSRect(x: 14, y: (h - labelHeight) / 2, width: max(20, allowButton.frame.minX - 10 - 14),
+                             height: labelHeight)
+    }
+}
+
+struct Ripple {
+    var center: CGPoint
+    var start: TimeInterval
+    var color: UInt32
+}
+
 final class AnnotationCanvasView: NSView {
     var items: [Annotation] = []
+
+    // AI ghost cursor, in view coordinates (flipped, origin top left of the shared target).
+    var onCursorGone: (() -> Void)?
+    private var cursorPoint: CGPoint?
+    private var glideFrom = CGPoint.zero
+    private var glideTo = CGPoint.zero
+    private var glideStart: TimeInterval = 0
+    private var glideDuration: TimeInterval = 0
+    private var cursorLabel = ""
+    private var cursorActive: TimeInterval = 0
+    private var cursorAlpha: CGFloat = 0
+    private var ripples: [Ripple] = []
+    private var animTimer: Timer?
+    private var lastCursorDirty = CGRect.null
+    private var forceRedraw = false
+
+    var cursorShown: Bool { cursorPoint != nil }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
@@ -381,6 +569,195 @@ final class AnnotationCanvasView: NSView {
         for item in items where item.kind == .box || item.kind == .circle { drawShape(item) }
         for item in items where item.kind == .arrow { drawArrow(item) }
         for item in items { if let text = item.label { drawLabel(text, for: item) } }
+        drawRipples()
+        drawCursor()
+    }
+
+    // MARK: Ghost cursor
+
+    /// Glides the cursor to `target` over `duration` seconds, fading it in when it was hidden.
+    func moveCursor(to target: CGPoint, label: String, duration: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let from = cursorPoint ?? CGPoint(x: target.x - 36, y: target.y - 24)
+        if cursorPoint == nil { cursorAlpha = 0 }
+        glideFrom = from
+        glideTo = target
+        glideStart = now
+        glideDuration = max(0, duration)
+        cursorLabel = truncated(label, 28)
+        cursorActive = now
+        cursorPoint = duration > 0 ? from : target
+        forceRedraw = true
+        startAnimating()
+        tick()
+    }
+
+    func touchCursor() {
+        guard cursorPoint != nil else { return }
+        cursorActive = ProcessInfo.processInfo.systemUptime
+        startAnimating()
+    }
+
+    func addRipple(at center: CGPoint, color: UInt32) {
+        ripples.append(Ripple(center: center, start: ProcessInfo.processInfo.systemUptime, color: color))
+        cursorActive = ProcessInfo.processInfo.systemUptime
+        startAnimating()
+        tick()
+    }
+
+    func hideCursor() {
+        let hadCursor = cursorPoint != nil || !ripples.isEmpty
+        cursorPoint = nil
+        ripples.removeAll()
+        cursorAlpha = 0
+        animTimer?.invalidate()
+        animTimer = nil
+        if !lastCursorDirty.isNull { setNeedsDisplay(lastCursorDirty) }
+        lastCursorDirty = .null
+        if hadCursor { onCursorGone?() }
+    }
+
+    private func startAnimating() {
+        guard animTimer == nil else { return }
+        animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    private func tick() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let before = (cursorPoint, cursorAlpha, ripples.count)
+        ripples.removeAll { now - $0.start >= rippleDuration }
+        if cursorPoint != nil {
+            if glideDuration > 0 {
+                let t = min(1, (now - glideStart) / glideDuration)
+                let e = CGFloat(1 - pow(1 - t, 3))  // ease out cubic
+                cursorPoint = CGPoint(x: glideFrom.x + (glideTo.x - glideFrom.x) * e,
+                                      y: glideFrom.y + (glideTo.y - glideFrom.y) * e)
+                if t >= 1 { glideDuration = 0 }
+            } else {
+                cursorPoint = glideTo
+            }
+            let idle = now - cursorActive
+            if idle > cursorIdleFade {
+                cursorAlpha = CGFloat(max(0, 1 - (idle - cursorIdleFade) / cursorFadeDuration))
+            } else {
+                cursorAlpha = min(1, cursorAlpha + 0.2)
+            }
+        }
+        let changed = before.0 != cursorPoint || before.1 != cursorAlpha || before.2 != ripples.count
+            || !ripples.isEmpty || lastCursorDirty.isNull || forceRedraw
+        forceRedraw = false
+        if changed {
+            let dirty = cursorDirtyRect(now: now)
+            let region = lastCursorDirty.isNull ? dirty : (dirty.isNull ? lastCursorDirty : lastCursorDirty.union(dirty))
+            if !region.isNull { setNeedsDisplay(region) }
+            lastCursorDirty = dirty
+        }
+        if cursorPoint != nil && cursorAlpha <= 0 && now - cursorActive > cursorIdleFade {
+            hideCursor()
+            return
+        }
+        if cursorPoint == nil && ripples.isEmpty {
+            animTimer?.invalidate()
+            animTimer = nil
+        }
+    }
+
+    private func cursorPath(_ tip: CGPoint) -> NSBezierPath {
+        let s: CGFloat = 1.2
+        let shape: [(CGFloat, CGFloat)] = [(0, 0), (0, 17), (4.2, 13.1), (7.1, 19.6), (9.7, 18.4), (6.9, 12.1), (12.3, 12.1)]
+        let path = NSBezierPath()
+        for (i, p) in shape.enumerated() {
+            let q = CGPoint(x: tip.x + p.0 * s, y: tip.y + p.1 * s)
+            if i == 0 { path.move(to: q) } else { path.line(to: q) }
+        }
+        path.close()
+        path.lineJoinStyle = .round
+        return path
+    }
+
+    private func cursorPill(_ tip: CGPoint) -> (CGRect, NSAttributedString)? {
+        guard !cursorLabel.isEmpty else { return nil }
+        let text = NSAttributedString(string: cursorLabel, attributes: [
+            .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: rgb(0x0b1220)])
+        let size = text.size()
+        let w = ceil(size.width) + 16, h = ceil(size.height) + 6
+        var x = tip.x + 15, y = tip.y + 20
+        if x + w > bounds.maxX - 4 { x = tip.x - 6 - w }
+        if y + h > bounds.maxY - 4 { y = tip.y - 6 - h }
+        let area = bounds.insetBy(dx: 2, dy: 2)
+        return (clampRect(CGRect(x: x, y: y, width: w, height: h), area.width > w && area.height > h ? area : bounds), text)
+    }
+
+    private func cursorDirtyRect(now: TimeInterval) -> CGRect {
+        var rect = CGRect.null
+        if let tip = cursorPoint {
+            rect = CGRect(x: tip.x - 14, y: tip.y - 14, width: 46, height: 52)
+            if let (pill, _) = cursorPill(tip) { rect = rect.union(pill.insetBy(dx: -10, dy: -10)) }
+        }
+        for r in ripples {
+            rect = rect.union(CGRect(x: r.center.x - 46, y: r.center.y - 46, width: 92, height: 92))
+        }
+        return rect
+    }
+
+    private func drawRipples() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for r in ripples {
+            let t = CGFloat(min(1, max(0, (now - r.start) / rippleDuration)))
+            let radius = 8 + 26 * (1 - (1 - t) * (1 - t))
+            let alpha = 1 - t
+            let ring = NSBezierPath(ovalIn: CGRect(x: r.center.x - radius, y: r.center.y - radius,
+                                                   width: radius * 2, height: radius * 2))
+            let color = rgb(r.color)
+            color.withAlphaComponent(0.16 * alpha).setFill()
+            ring.fill()
+            NSGraphicsContext.saveGraphicsState()
+            glow(color.withAlphaComponent(alpha), blur: 8)
+            color.withAlphaComponent(alpha).setStroke()
+            ring.lineWidth = 2.5
+            ring.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+    }
+
+    private func drawCursor() {
+        guard let tip = cursorPoint, cursorAlpha > 0.01, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let cyan = rgb(0x38bdf8)
+        ctx.saveGState()
+        ctx.setAlpha(cursorAlpha)
+        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+        let arrow = cursorPath(tip)
+        NSGraphicsContext.saveGraphicsState()
+        glow(cyan, blur: 10)
+        cyan.setFill()
+        arrow.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        cyan.setFill()
+        arrow.fill()
+        rgb(0x06080d, 0.9).setStroke()
+        arrow.lineWidth = 1.6
+        arrow.stroke()
+        if let (pill, text) = cursorPill(tip) {
+            let shape = NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2)
+            NSGraphicsContext.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor(white: 0, alpha: 0.4)
+            shadow.shadowBlurRadius = 6
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.set()
+            cyan.setFill()
+            shape.fill()
+            NSGraphicsContext.restoreGraphicsState()
+            rgb(0x06080d, 0.45).setStroke()
+            shape.lineWidth = 1
+            shape.stroke()
+            let size = text.size()
+            text.draw(at: CGPoint(x: pill.midX - size.width / 2, y: pill.midY - size.height / 2))
+        }
+        ctx.endTransparencyLayer()
+        ctx.restoreGState()
     }
 
     private func drawSpotlights(_ spots: [Annotation]) {
@@ -580,12 +957,65 @@ final class AnnotationCanvasView: NSView {
 
 // MARK: Controller
 
+struct ActionError: Error {
+    let code: String
+    let message: String
+
+    static let disabled = ActionError(code: "disabled", message: "Desktop control is disabled.")
+    static let paused = ActionError(code: "paused", message: "User took control; paused.")
+    static func bad(_ message: String) -> ActionError { ActionError(code: "bad_request", message: message) }
+}
+
+struct PendingApproval: Equatable {
+    var id: String
+    var summary: String
+}
+
+enum PauseReason {
+    case user, emergency, button, remote
+
+    var note: String {
+        switch self {
+        case .user: return "You have control"
+        case .emergency: return "Emergency stop"
+        case .button, .remote: return ""
+        }
+    }
+}
+
 @MainActor
 final class Overlay {
     let notch: OverlayPanel
     let notchView: NotchView
     let canvas: OverlayPanel
     let canvasView: AnnotationCanvasView
+    let approval: OverlayPanel
+    let approvalView: ApprovalView
+
+    // Skydive desktop control
+    var controlEnabled = false
+    var controlPaused = false
+    var pauseLatched = false  // a pause raised here, held until the parent confirms it or the user resumes
+    var pauseReason: PauseReason?
+    var pendingApproval: PendingApproval? {
+        didSet {
+            // Both an inline decision (state update) and a pill decision end the old pointer gesture.
+            if oldValue != nil && pendingApproval == nil { lastSyntheticPoint = nil }
+        }
+    }
+    var dismissedApprovals: [String] = []
+    var ignoreHumanMouseUntil = Date.distantPast
+    var lastSyntheticPoint: CGPoint?
+    var lastEscape: TimeInterval = 0
+    var monitors: [Any] = []
+    var actionQueue: [[String: Any]] = []
+    var actionRunning = false
+    var targetCGRect: CGRect?
+    lazy var eventSource: CGEventSource? = {
+        let src = CGEventSource(stateID: .hidSystemState)
+        src?.userData = SYNTHETIC_TAG
+        return src
+    }()
 
     var items: [Annotation] = []
     var botName = "Agent"
@@ -636,6 +1066,23 @@ final class Overlay {
         canvasView = AnnotationCanvasView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
         canvasView.autoresizingMask = [.width, .height]
         canvas.contentView = canvasView
+
+        let approvalFrame = NSRect(x: 0, y: 0, width: 300, height: approvalHeight)
+        approval = OverlayPanel(contentRect: approvalFrame, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+        approval.isFloatingPanel = true
+        approval.level = .statusBar
+        approval.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        approval.hidesOnDeactivate = false
+        approval.hasShadow = true
+        approval.isOpaque = false
+        approval.backgroundColor = .clear
+        approval.isMovableByWindowBackground = false
+        approval.becomesKeyOnlyIfNeeded = true
+        approval.worksWhenModal = true
+        approval.sharingType = .none
+        approvalView = ApprovalView(frame: approvalFrame)
+        approval.contentView = approvalView
     }
 
     func start() {
@@ -645,13 +1092,22 @@ final class Overlay {
             emit(#"{"event":"action","action":"clear_annotations"}"#)
         }
         notchView.endButton.onClick = { emit(#"{"event":"action","action":"stop_call"}"#) }
+        notchView.controlButton.onClick = { [unowned self] in
+            if self.controlPaused { self.resumeFromPill() } else { self.pauseFromPill() }
+        }
+        approvalView.allowButton.onClick = { [unowned self] in self.answerApproval("approve_action") }
+        approvalView.denyButton.onClick = { [unowned self] in self.answerApproval("deny_action") }
+        canvasView.onCursorGone = { [unowned self] in self.updateCanvasVisibility(fade: false) }
 
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { self.lastWindowRect = nil; self.refreshTarget() }
         }
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: notch, queue: .main) { _ in
-            MainActor.assumeIsolated { if !self.placingNotch { self.notchUserPlaced = true } }
+            MainActor.assumeIsolated {
+                if !self.placingNotch { self.notchUserPlaced = true }
+                self.positionApproval()
+            }
         }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             MainActor.assumeIsolated {
@@ -671,10 +1127,13 @@ final class Overlay {
         switch cmd {
         case "state": applyState(obj)
         case "annotate": annotate(obj)
+        case "action": enqueueAction(obj)
         case "clear":
             setItems([])
             emit(#"{"event":"cleared","count":0}"#)
-        case "quit": exit(0)
+        case "quit":
+            removeMonitors()
+            exit(0)
         default: break  // ping and unknown commands only reset the watchdog
         }
     }
@@ -689,8 +1148,468 @@ final class Overlay {
         showNotch = (obj["show_notch"] as? Bool) ?? true
         hasState = true
         if let src = obj["source"] as? String { setSource(src) }
+        applyControlState(obj)
         updateNotch()
+        updateApproval()
         updateCanvasVisibility(fade: true)
+    }
+
+    // MARK: Skydive control state
+
+    /// control_enabled is fail closed (absent means false). control_paused is sticky (absent keeps the
+    /// current value), and a pause raised here ignores control_paused false until the parent has echoed
+    /// control_paused true or the user pressed Resume.
+    private func applyControlState(_ obj: [String: Any]) {
+        let enabled = (obj["control_enabled"] as? Bool) ?? false
+        if let paused = obj["control_paused"] as? Bool {
+            if paused {
+                controlPaused = true
+                pauseLatched = false
+                if pauseReason == nil { pauseReason = .remote }
+            } else if !pauseLatched {
+                if controlPaused { lastSyntheticPoint = nil }
+                controlPaused = false
+                pauseReason = nil
+            }
+        }
+        if enabled != controlEnabled {
+            controlEnabled = enabled
+            lastSyntheticPoint = nil
+            if !enabled {
+                pauseLatched = false
+                failQueuedActions(.disabled)
+            }
+        }
+        if controlPaused { failQueuedActions(.paused) }
+        updateMonitors()
+
+        switch obj["pending_approval"] {
+        case let raw as [String: Any]:
+            let rawID = raw["id"] ?? raw["approval_id"]
+            let id = (rawID as? String) ?? (rawID as? NSNumber)?.stringValue ?? ""
+            let summary = ((raw["summary"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if id.isEmpty || dismissedApprovals.contains(id) {
+                pendingApproval = nil
+            } else {
+                pendingApproval = PendingApproval(id: id, summary: truncated(summary.isEmpty ? "Run the next action" : summary, 140))
+            }
+        default:
+            pendingApproval = nil
+        }
+    }
+
+    private func controlMode() -> ControlMode {
+        guard controlEnabled else { return .off }
+        return controlPaused ? .paused(pauseReason?.note ?? "") : .active
+    }
+
+    private func pauseLocally(_ reason: PauseReason) {
+        controlPaused = true
+        pauseLatched = true
+        pauseReason = reason
+        failQueuedActions(.paused)
+        updateNotch()
+    }
+
+    private func pauseFromPill() {
+        guard controlEnabled, !controlPaused else { return }
+        pauseLocally(.button)
+        emit(#"{"event":"action","action":"pause_control"}"#)
+    }
+
+    private func resumeFromPill() {
+        guard controlEnabled, controlPaused else { return }
+        controlPaused = false
+        pauseLatched = false
+        pauseReason = nil
+        lastSyntheticPoint = nil
+        updateNotch()
+        emit(#"{"event":"action","action":"resume_control"}"#)
+    }
+
+    private func emergencyStop() {
+        controlPaused = true
+        pauseLatched = true
+        pauseReason = .emergency
+        failQueuedActions(.paused)
+        dismissPendingApproval()
+        setItems([])
+        canvasView.hideCursor()
+        updateApproval()
+        updateCanvasVisibility(fade: false)
+        emit(#"{"event":"action","action":"emergency_stop"}"#)
+    }
+
+    private func dismissPendingApproval() {
+        guard let pending = pendingApproval else { return }
+        dismissedApprovals.append(pending.id)
+        if dismissedApprovals.count > 64 { dismissedApprovals.removeFirst(dismissedApprovals.count - 64) }
+        pendingApproval = nil
+    }
+
+    private func answerApproval(_ action: String) {
+        guard let pending = pendingApproval else { return }
+        dismissPendingApproval()
+        updateApproval()
+        emitJSON(["event": "action", "action": action, "approval_id": pending.id])
+    }
+
+    // MARK: Override monitors (installed only while control is enabled)
+
+    private func updateMonitors() {
+        if controlEnabled && monitors.isEmpty {
+            installMonitors()
+        } else if !controlEnabled && !monitors.isEmpty {
+            removeMonitors()
+        }
+    }
+
+    private func installMonitors() {
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown], handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.humanMouse(event) }
+        }) { monitors.append(m) }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.keyDown(event) }
+        }) { monitors.append(m) }
+        if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.keyDown(event) }
+            return event
+        }) { monitors.append(m) }
+    }
+
+    func removeMonitors() {
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+    }
+
+    private func isSynthetic(_ event: NSEvent) -> Bool {
+        event.cgEvent?.getIntegerValueField(.eventSourceUserData) == SYNTHETIC_TAG
+    }
+
+    private func humanMouse(_ event: NSEvent) {
+        guard controlEnabled, !controlPaused, pendingApproval == nil,
+              !isSynthetic(event), Date() > ignoreHumanMouseUntil else { return }
+        if event.type == .mouseMoved {
+            // Moves count only after the agent has placed the pointer somewhere it can be taken from.
+            guard let last = lastSyntheticPoint, let location = event.cgEvent?.location,
+                  distance(location, last) > humanMoveThreshold
+            else { return }
+        }
+        pauseLocally(.user)
+        emit(#"{"event":"action","action":"user_took_control"}"#)
+    }
+
+    private func keyDown(_ event: NSEvent) {
+        guard event.keyCode == 53, controlEnabled, !isSynthetic(event) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastEscape <= escapeDoubleTap {
+            lastEscape = 0
+            emergencyStop()
+        } else {
+            lastEscape = now
+        }
+    }
+
+    // MARK: Desktop actions
+
+    private func enqueueAction(_ obj: [String: Any]) {
+        actionQueue.append(obj)
+        guard !actionRunning else { return }
+        actionRunning = true
+        Task { @MainActor in
+            while !self.actionQueue.isEmpty {
+                let next = self.actionQueue.removeFirst()
+                await self.runAction(next)
+            }
+            self.actionRunning = false
+        }
+    }
+
+    private func failQueuedActions(_ error: ActionError) {
+        let queued = actionQueue
+        actionQueue.removeAll()
+        for obj in queued { report(actionID(obj), error) }
+    }
+
+    private func actionID(_ obj: [String: Any]) -> String {
+        (obj["action_id"] as? String) ?? (obj["action_id"] as? NSNumber)?.stringValue ?? ""
+    }
+
+    private func report(_ id: String, _ error: ActionError) {
+        emitJSON(["event": "action_result", "action_id": id, "ok": false, "code": error.code, "error": error.message])
+    }
+
+    private func checkpoint() throws {
+        if !controlEnabled { throw ActionError.disabled }
+        if controlPaused { throw ActionError.paused }
+    }
+
+    /// Sleeps without giving up; used between paired events (down then up) that must always complete.
+    private func sleepRaw(_ seconds: Double) async {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        lastCommand = ProcessInfo.processInfo.systemUptime
+    }
+
+    private func runAction(_ obj: [String: Any]) async {
+        let id = actionID(obj)
+        let kind = ((obj["kind"] as? String) ?? "").lowercased()
+        do {
+            try checkpoint()
+            let cgKinds: Set<String> = ["click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey"]
+            guard cgKinds.contains(kind) || kind == "open_app" else { throw ActionError.bad("Unknown action kind.") }
+            if cgKinds.contains(kind) && !AXIsProcessTrusted() {
+                throw ActionError(code: "no_accessibility", message: "macOS Accessibility permission is required.")
+            }
+            if let src = obj["source"] as? String, src != source { setSource(src) } else { refreshTarget() }
+            try await perform(kind, obj)
+            emitJSON(["event": "action_result", "action_id": id, "ok": true, "kind": kind])
+        } catch let error as ActionError {
+            report(id, error)
+        } catch {
+            report(id, ActionError(code: "failed", message: "\(error)"))
+        }
+    }
+
+    private func number(_ obj: [String: Any], _ key: String) -> Double? {
+        guard let n = obj[key] as? NSNumber, !(obj[key] is Bool) else { return nil }
+        let v = n.doubleValue
+        return v.isFinite ? v : nil
+    }
+
+    /// Normalized 0 to 1000 (y, x) over the shared target to a CoreGraphics global point.
+    private func targetPoint(_ obj: [String: Any], y yKey: String, x xKey: String) throws -> CGPoint? {
+        guard let y = number(obj, yKey), let x = number(obj, xKey) else { return nil }
+        guard let rect = targetCGRect else {
+            throw ActionError(code: "no_target", message: "The shared screen or window is not visible.")
+        }
+        return CGPoint(x: rect.minX + CGFloat(clamp1000(x) / 1000) * max(0, rect.width - 1),
+                       y: rect.minY + CGFloat(clamp1000(y) / 1000) * max(0, rect.height - 1))
+    }
+
+    private func requiredPoint(_ obj: [String: Any], y: String = "y", x: String = "x") throws -> CGPoint {
+        guard let p = try targetPoint(obj, y: y, x: x) else { throw ActionError.bad("Missing \(y) and \(x).") }
+        return p
+    }
+
+    private func local(_ p: CGPoint) -> CGPoint? {
+        guard let rect = targetCGRect else { return nil }
+        return CGPoint(x: p.x - rect.minX, y: p.y - rect.minY)
+    }
+
+    private func cursorLabel(_ obj: [String: Any]) -> String {
+        let label = ((obj["label"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? botName : label
+    }
+
+    private func showCursor(at p: CGPoint, label: String, duration: TimeInterval) {
+        guard let point = local(p) else { return }
+        canvasView.moveCursor(to: point, label: label, duration: duration)
+        updateCanvasVisibility(fade: false)
+    }
+
+    private func ripple(at p: CGPoint, color: UInt32) {
+        guard let point = local(p) else { return }
+        canvasView.addRipple(at: point, color: color)
+    }
+
+    /// Animates the ghost cursor to the target, then rechecks that control is still allowed.
+    private func glide(to p: CGPoint, label: String) async throws {
+        showCursor(at: p, label: label, duration: 0.09)
+        await sleepRaw(0.09)
+        try checkpoint()
+    }
+
+    private func post(_ event: CGEvent?, at point: CGPoint? = nil) throws {
+        guard let event else { throw ActionError(code: "failed", message: "Could not create the input event.") }
+        event.setIntegerValueField(.eventSourceUserData, value: SYNTHETIC_TAG)
+        ignoreHumanMouseUntil = Date().addingTimeInterval(syntheticGrace)
+        if let point { lastSyntheticPoint = point }
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton, clicks: Int64 = 1) -> CGEvent? {
+        let event = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: p, mouseButton: button)
+        if type != .mouseMoved { event?.setIntegerValueField(.mouseEventClickState, value: clicks) }
+        return event
+    }
+
+    private func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> CGEvent? {
+        let event = CGEvent(keyboardEventSource: eventSource, virtualKey: code, keyDown: down)
+        event?.flags = flags
+        return event
+    }
+
+    private func perform(_ kind: String, _ obj: [String: Any]) async throws {
+        let label = cursorLabel(obj)
+        switch kind {
+        case "move":
+            let p = try requiredPoint(obj)
+            try await glide(to: p, label: label)
+            try post(mouse(.mouseMoved, p, .left), at: p)
+
+        case "click", "double_click":
+            let p = try requiredPoint(obj)
+            try await glide(to: p, label: label)
+            try post(mouse(.mouseMoved, p, .left), at: p)
+            ripple(at: p, color: 0x38bdf8)
+            try post(mouse(.leftMouseDown, p, .left, clicks: 1), at: p)
+            await sleepRaw(0.025)
+            try post(mouse(.leftMouseUp, p, .left, clicks: 1), at: p)
+            if kind == "double_click" {
+                await sleepRaw(0.045)
+                ripple(at: p, color: 0x38bdf8)
+                try post(mouse(.leftMouseDown, p, .left, clicks: 2), at: p)
+                await sleepRaw(0.025)
+                try post(mouse(.leftMouseUp, p, .left, clicks: 2), at: p)
+            }
+
+        case "right_click":
+            let p = try requiredPoint(obj)
+            try await glide(to: p, label: label)
+            try post(mouse(.mouseMoved, p, .right), at: p)
+            ripple(at: p, color: 0xfb7185)
+            try post(mouse(.rightMouseDown, p, .right), at: p)
+            await sleepRaw(0.025)
+            try post(mouse(.rightMouseUp, p, .right), at: p)
+
+        case "drag":
+            let a = try requiredPoint(obj)
+            let b = try requiredPoint(obj, y: "to_y", x: "to_x")
+            try await glide(to: a, label: label)
+            try post(mouse(.mouseMoved, a, .left), at: a)
+            try post(mouse(.leftMouseDown, a, .left), at: a)
+            await sleepRaw(0.04)
+            var current = a
+            var interrupted: ActionError?
+            for step in 1...8 {
+                let t = CGFloat(step) / 8
+                let e = t < 0.5 ? 2 * t * t : 1 - pow(-2 * t + 2, 2) / 2  // ease in out
+                current = CGPoint(x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e)
+                try? post(mouse(.leftMouseDragged, current, .left), at: current)
+                if let point = local(current) { canvasView.moveCursor(to: point, label: label, duration: 0) }
+                await sleepRaw(0.02)
+                do { try checkpoint() } catch let error as ActionError { interrupted = error; break }
+            }
+            // Always release the button, even when the user took over mid drag.
+            try post(mouse(.leftMouseUp, current, .left), at: current)
+            if let interrupted { throw interrupted }
+
+        case "scroll":
+            let dy = Int32(max(-10000, min(10000, number(obj, "dy") ?? 0)))
+            let dx = Int32(max(-10000, min(10000, number(obj, "dx") ?? 0)))
+            guard dx != 0 || dy != 0 else { throw ActionError.bad("Scroll needs dx or dy.") }
+            if let p = try targetPoint(obj, y: "y", x: "x") {
+                try await glide(to: p, label: label)
+                try post(mouse(.mouseMoved, p, .left), at: p)
+            } else {
+                canvasView.touchCursor()
+            }
+            try post(CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2,
+                             wheel1: dy, wheel2: dx, wheel3: 0))
+
+        case "type_text":
+            guard let text = obj["text"] as? String, !text.isEmpty else { throw ActionError.bad("type_text needs text.") }
+            guard text.count <= maxTypeLength else { throw ActionError.bad("Text is longer than \(maxTypeLength) characters.") }
+            if let p = try targetPoint(obj, y: "y", x: "x") { showCursor(at: p, label: label, duration: 0.09) }
+            // Pace by UTF-16 units, including control keys, so a 500-character action stays well
+            // below the backend timeout. Keep Return and Tab as real keys and surrogate pairs intact.
+            let units = Array(text.utf16)
+            var i = 0
+            var nextYield = 16
+            while i < units.count {
+                try checkpoint()
+                let first = units[i]
+                if first == 9 || first == 10 || first == 13 {
+                    let code: CGKeyCode = first == 9 ? 48 : 36
+                    try post(key(code, down: true, flags: []))
+                    try post(key(code, down: false, flags: []))
+                    i += 1
+                    if first == 13 && i < units.count && units[i] == 10 { i += 1 }
+                } else {
+                    let start = i
+                    while i < units.count && i - start < 16 {
+                        let unit = units[i]
+                        if unit == 9 || unit == 10 || unit == 13 { break }
+                        if i - start == 15 && UTF16.isLeadSurrogate(unit) { break }
+                        i += 1
+                    }
+                    var chunk = Array(units[start..<i])
+                    for down in [true, false] {
+                        let event = key(0, down: down, flags: [])
+                        event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                        try post(event)
+                    }
+                }
+                if i >= nextYield && i < units.count {
+                    await sleepRaw(0.002)
+                    nextYield = i + 16
+                }
+            }
+            canvasView.touchCursor()
+
+        case "hotkey":
+            var names: [String] = []
+            if let list = obj["keys"] as? [Any] {
+                names = list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespaces).lowercased() }
+            } else if let combo = obj["keys"] as? String {
+                names = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            }
+            names = names.filter { !$0.isEmpty }
+            var mods: [(CGEventFlags, CGKeyCode)] = []
+            var main: CGKeyCode?
+            for name in names {
+                if let mod = modifierKey(name) {
+                    if !mods.contains(where: { $0.1 == mod.1 }) { mods.append(mod) }
+                } else if main == nil, let code = keyCodes[name] {
+                    main = code
+                } else {
+                    throw ActionError.bad("Unsupported key: \(name).")
+                }
+            }
+            guard let main else { throw ActionError.bad("Hotkey needs one non modifier key.") }
+            canvasView.touchCursor()
+            var flags: CGEventFlags = []
+            for (flag, code) in mods {
+                flags.insert(flag)
+                try post(key(code, down: true, flags: flags))
+                await sleepRaw(0.01)
+            }
+            try post(key(main, down: true, flags: flags))
+            await sleepRaw(0.02)
+            try post(key(main, down: false, flags: flags))
+            for (flag, code) in mods.reversed() {
+                await sleepRaw(0.01)
+                flags.remove(flag)
+                try post(key(code, down: false, flags: flags))
+            }
+
+        case "open_app":
+            let app = ((obj["app"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !app.isEmpty, app.count <= 200, !app.hasPrefix("-"), !app.contains("\0") else {
+                throw ActionError.bad("open_app needs an app name.")
+            }
+            let looksLikeBundle = app.contains(".") && !app.contains(" ") && !app.contains("/")
+            let args = looksLikeBundle && NSWorkspace.shared.urlForApplication(withBundleIdentifier: app) != nil
+                ? ["-b", app] : ["-a", app]
+            let status = await runOpen(args)
+            guard status == 0 else { throw ActionError(code: "failed", message: "Could not open \(app).") }
+
+        default:
+            throw ActionError.bad("Unknown action kind.")
+        }
+    }
+
+    /// Runs /usr/bin/open with an argument array (no shell), returning its exit status.
+    private func runOpen(_ args: [String]) async -> Int32 {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Int32, Never>) in
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = args
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            process.terminationHandler = { finished in continuation.resume(returning: finished.terminationStatus) }
+            do { try process.run() } catch { continuation.resume(returning: -1) }
+        }
     }
 
     private func annotate(_ obj: [String: Any]) {
@@ -760,6 +1679,7 @@ final class Overlay {
             guard let cg = windowBounds(wid) else {
                 lastWindowRect = nil
                 targetRect = nil
+                targetCGRect = nil
                 canvas.orderOut(nil)
                 return
             }
@@ -769,17 +1689,19 @@ final class Overlay {
             let center = NSPoint(x: frame.midX, y: frame.midY)
             let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
                 ?? NSScreen.screens.max(by: { $0.frame.intersection(frame).area < $1.frame.intersection(frame).area })
-            applyTarget(frame, screen: screen)
+            applyTarget(frame, cg: cg, screen: screen)
         } else {
             let index = Int(source.split(separator: ":").last.flatMap { Int($0) } ?? 1)
             let displays = activeDisplays()
             let id = index >= 1 && index <= displays.count ? displays[index - 1] : CGMainDisplayID()
             let screen = NSScreen.screens.first(where: { screenNumber($0) == id }) ?? NSScreen.main
-            applyTarget(cocoaRect(fromCG: CGDisplayBounds(id)), screen: screen)
+            let bounds = CGDisplayBounds(id)
+            applyTarget(cocoaRect(fromCG: bounds), cg: bounds, screen: screen)
         }
     }
 
-    private func applyTarget(_ frame: NSRect, screen: NSScreen?) {
+    private func applyTarget(_ frame: NSRect, cg: CGRect, screen: NSScreen?) {
+        targetCGRect = cg
         if frame != targetRect {
             targetRect = frame
             canvas.setFrame(frame, display: canvas.isVisible)
@@ -790,7 +1712,7 @@ final class Overlay {
     }
 
     private func updateCanvasVisibility(fade: Bool) {
-        let show = !items.isEmpty && targetRect != nil
+        let show = (!items.isEmpty || canvasView.cursorShown) && targetRect != nil
         if show && !canvas.isVisible {
             if fade {
                 canvas.alphaValue = 0
@@ -828,7 +1750,7 @@ final class Overlay {
     private func updateNotch() {
         let (label, color, pulse) = phaseInfo()
         let width = notchView.configure(name: botName, phase: label, color: color, pulse: pulse,
-                                        muted: muted, count: items.count)
+                                        muted: muted, count: items.count, control: controlMode())
         let old = notch.frame
         if abs(old.width - width) > 0.5 {
             setNotchFrame(NSRect(x: old.midX - width / 2, y: old.minY, width: width, height: notchHeight))
@@ -862,6 +1784,44 @@ final class Overlay {
         placingNotch = true
         notch.setFrame(frame, display: notch.isVisible)
         placingNotch = false
+        positionApproval()
+    }
+
+    // MARK: Approval strip
+
+    /// A separate panel tucked under the pill, so the pill itself never changes height or jumps.
+    private func approvalFrame(width: CGFloat) -> NSRect {
+        let anchor = notch.frame
+        var frame = NSRect(x: anchor.midX - width / 2, y: anchor.minY - approvalGap - approvalHeight,
+                           width: width, height: approvalHeight)
+        if let screen = NSScreen.screens.first(where: { screenNumber($0) == notchScreenID }) ?? NSScreen.main {
+            frame = clampRect(frame, screen.visibleFrame)
+        }
+        return frame
+    }
+
+    private func positionApproval() {
+        guard approval.isVisible else { return }
+        approval.setFrame(approvalFrame(width: approval.frame.width), display: true)
+    }
+
+    private func updateApproval() {
+        guard let pending = pendingApproval, hasState else {
+            if approval.isVisible { approval.orderOut(nil) }
+            return
+        }
+        let width = approvalView.configure(summary: pending.summary)
+        approval.setFrame(approvalFrame(width: width), display: approval.isVisible)
+        approvalView.needsLayout = true
+        approval.invalidateShadow()
+        if !approval.isVisible {
+            approval.alphaValue = 0
+            approval.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                approval.animator().alphaValue = 1
+            }
+        }
     }
 }
 

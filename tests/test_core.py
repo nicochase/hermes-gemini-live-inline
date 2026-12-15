@@ -10,6 +10,8 @@ import os
 import queue
 import subprocess
 import sys
+import threading
+import time
 import types
 import wave
 from pathlib import Path
@@ -329,7 +331,8 @@ def test_create_session_mints_single_use_token(monkeypatch):
     session = core.create_session({"proactive_video": True, "rant_lock": True, "thinking_level": "low",
                                    "resume_handle": "handle-12345"})
     assert set(session) == {"token", "ws_url", "expires_at", "resumed", "rant_lock",
-                            "proactive_video_pref", "overlay_supported", *core.DEFAULT_SETTINGS}
+                            "proactive_video_pref", "overlay_supported", "accessibility_granted",
+                            *core.DEFAULT_SETTINGS}
     assert session["rant_lock"] and session["resumed"] and session["thinking_level"] == "low"
     assert sent["url"] == core.TOKEN_URL
     body = sent["body"]
@@ -644,7 +647,8 @@ def test_routes(monkeypatch, config):
                      ("POST", "/settings"), ("GET", "/voices"),
                      ("POST", "/copy-settings"), ("POST", "/voice-preview"),
                      ("POST", "/overlay/state"), ("POST", "/overlay/annotate"),
-                     ("POST", "/overlay/clear"), ("POST", "/overlay/stop")}
+                     ("POST", "/overlay/clear"), ("POST", "/overlay/stop"),
+                     ("POST", "/overlay/action"), ("POST", "/overlay/open-accessibility")}
     app = FastAPI()
     app.include_router(api.router)
     client = TestClient(app)
@@ -1757,7 +1761,8 @@ def test_overlay_lifecycle(monkeypatch):
     state = manager.update_state({"active": True, "bot_name": "Test Bot", "phase": "listening",
                                   "muted": False, "source": "display:1", "sharing": "true",
                                   "show_notch": True, "junk": 1})
-    assert state == {"ok": True, "supported": True, "running": True, "count": 0, "actions": []}
+    assert state == {"ok": True, "supported": True, "running": True, "count": 0, "actions": [],
+                     "approval_events": []}
     helper = spawned[0]
     assert helper.command == ["fake-overlay"]
     assert helper.kwargs == {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
@@ -1818,7 +1823,7 @@ def test_overlay_inactive_state_stops_the_helper(monkeypatch):
     spawned = _fake_helper(monkeypatch)
     core.overlay_state({"active": True})
     assert core.overlay_state({"active": False}) == {"ok": True, "supported": True, "running": False,
-                                                     "count": 0, "actions": []}
+                                                     "count": 0, "actions": [], "approval_events": []}
     assert spawned[0].sent[-1] == {"cmd": "quit"}
     assert core.overlay_state({"active": False})["ok"] and len(spawned) == 1
 
@@ -1967,7 +1972,8 @@ def test_overlay_compiles_once_and_again_when_the_script_changes(monkeypatch, tm
     assert len(compiled) == 1
     command, kwargs = compiled[0]
     assert command[:2] == ["/usr/bin/swiftc", "-O"] and str(core._OVERLAY_SCRIPT) in command
-    assert {"AppKit", "CoreGraphics", "QuartzCore"} <= set(command) and kwargs["timeout"] == 30
+    assert {"AppKit", "CoreGraphics", "QuartzCore", "ApplicationServices"} <= set(command)
+    assert kwargs["timeout"] == 30
     assert [p.name for p in binary.parent.iterdir()] == ["screen-overlay"]
     later = binary.stat().st_mtime + 10
     os.utime(core._OVERLAY_SCRIPT, (later, later))
@@ -2011,6 +2017,348 @@ def test_overlay_routes(monkeypatch, config):
         assert [command["cmd"] for command in spawned[0].sent] == ["state", "annotate", "clear", "quit"]
         assert client.post("/overlay/state", params={"profile": "../x"},
                            json={"active": True}).status_code == 400
+    finally:
+        api.core._overlay.stop()
+
+
+# ── desktop control ─────────────────────────────────────────────────────────────────────────────
+
+CLICK = {"kind": "click", "x": 10, "y": 20}
+CONTROL_TOOLS = ["ask_hermes", "steer_hermes", "cancel_hermes", "annotate_screen", "clear_annotations",
+                 "desktop_action"]
+
+
+def _control_helper(monkeypatch, module=core, reply=None, access=True) -> list:
+    """A fake helper that answers every ``action`` command with *reply*; ``reply={}`` stays silent."""
+    reply = {"ok": True} if reply is None else reply
+    spawned = _fake_helper(monkeypatch, module=module)
+    monkeypatch.setattr(module, "accessibility_access", lambda: access)
+    popen = module.subprocess.Popen
+
+    def answering(command, **kwargs):
+        helper = popen(command, **kwargs)
+        write = helper.write
+
+        def answer(line):
+            write(line)
+            sent = helper.sent[-1]
+            if sent["cmd"] == "action" and reply:
+                helper.stdout.queue.put(json.dumps(
+                    {"event": "action_result", "action_id": sent["action_id"], **reply}) + "\n")
+
+        helper.write = answer
+        return helper
+
+    monkeypatch.setattr(module.subprocess, "Popen", answering)
+    return spawned
+
+
+def _actions_sent(spawned) -> list:
+    return [command for helper in spawned for command in helper.sent if command["cmd"] == "action"]
+
+
+def test_desktop_control_is_off_by_default_and_saves(config, monkeypatch):
+    assert core.DEFAULT_SETTINGS["desktop_control"] is False and core.load_settings()["desktop_control"] is False
+    monkeypatch.setattr(core, "_write_setting", lambda key, value: _settings_in(config, **{key: value}))
+    result = core.save_settings({"desktop_control": "on"})
+    assert result["ok"] and result["settings"]["desktop_control"] is True
+    assert core.load_settings()["desktop_control"] is True
+
+
+@pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
+def test_accessibility_reaches_status_and_session(monkeypatch, platform, granted):
+    monkeypatch.setattr(core.sys, "platform", platform)
+    monkeypatch.setattr(core, "screen_access", lambda: None)
+    monkeypatch.setattr(core, "accessibility_access", lambda: granted)
+    monkeypatch.setattr(core, "_secret", lambda name: FAKE_KEY)
+    monkeypatch.setattr(core, "_google_request", lambda url, key, body=None: {"name": "auth_tokens/fake"})
+    for view in (core.status(), core.create_session({})):
+        assert view["accessibility_granted"] is granted and view["desktop_control"] is False
+
+
+def test_accessibility_is_unknown_off_macos(monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "linux")
+    assert core.accessibility_access() is None
+
+
+@pytest.mark.parametrize("platform,enabled", [("darwin", True), ("darwin", False),
+                                              ("linux", True), ("win32", True)])
+def test_control_tool_and_policy_only_when_enabled_on_macos(config, monkeypatch, platform, enabled):
+    monkeypatch.setattr(core.sys, "platform", platform)
+    _settings_in(config, desktop_control=enabled, screen_overlay=False)
+    setup = core.build_setup()
+    names = [d["name"] for d in setup["tools"][0]["functionDeclarations"]]
+    wanted = platform == "darwin" and enabled
+    assert names == (CONTROL_TOOLS if wanted else CONTROL_TOOLS[:3])
+    assert (core._CONTROL_POLICY in _text(setup)) is wanted
+    assert (core._OVERLAY_POLICY in _text(setup)) is wanted
+
+
+def test_control_overrides_engine_first_only_for_shared_screen_ui(config, monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    _settings_in(config, desktop_control=True, delegation_mode="engine_first", google_search=True)
+    text = _text(core.build_setup())
+    assert text.index("Delegating (engine first)") < text.index("overrides engine_first")
+    assert "direct UI interactions on the shared screen" in text
+    assert "Use desktop_action in the same turn to click buttons, scroll, navigate apps or the browser, and type into forms" in text
+    assert "For shell commands, code edits, file or data work, and agent tasks, always use ask_hermes" in text
+
+
+def test_a_request_can_turn_control_off_but_never_on(config, monkeypatch):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    assert core._CONTROL_POLICY not in _text(core.build_setup(desktop_control=True))
+    _settings_in(config, desktop_control=True)
+    assert core._CONTROL_POLICY in _text(core.build_setup())
+    assert core._CONTROL_POLICY not in _text(core.build_setup(desktop_control=False))
+
+
+def test_control_declaration_shape():
+    declaration = core.tool_declarations(include_control=True)[-1]
+    assert [d["name"] for d in core.tool_declarations(include_control=True)] == CONTROL_TOOLS
+    assert declaration["behavior"] == "NON_BLOCKING"
+    parameters = declaration["parameters"]
+    assert parameters["required"] == ["kind"]
+    assert parameters["properties"]["kind"]["enum"] == [
+        "click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey", "open_app"]
+    assert set(parameters["properties"]) == {"kind", "y", "x", "to_y", "to_x", "dx", "dy", "text", "keys",
+                                             "app", "label", "confirm"}
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ({"kind": "click", "x": -5, "y": 4000.4, "text": "ignored"}, {"kind": "click", "x": 0, "y": 1000}),
+    ({"kind": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 9999},
+     {"kind": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 1000}),
+    ({"kind": "scroll", "dy": -9999}, {"kind": "scroll", "dx": 0, "dy": -2000}),
+    ({"kind": "type_text", "text": " hi "}, {"kind": "type_text", "text": " hi "}),
+    ({"kind": "hotkey", "keys": ["Cmd", " L "]}, {"kind": "hotkey", "keys": ["cmd", "l"]}),
+    ({"kind": "open_app", "app": " Safari ", "label": "a" * 90, "confirm": "true"},
+     {"kind": "open_app", "app": "Safari", "label": "a" * 60, "confirm": True}),
+])
+def test_normalize_desktop_action(raw, expected):
+    clean = core.normalize_desktop_action(raw)
+    assert clean == {"confirm": False, **expected}
+    assert core.normalize_desktop_action(clean) == clean  # an approved action is sent back unchanged
+
+
+@pytest.mark.parametrize("raw", [
+    None, [], {}, {"kind": "exec"}, {"kind": ["click"]},
+    {"kind": "click", "x": 1}, {"kind": "move", "x": "1", "y": 2}, {"kind": "click", "x": True, "y": 2},
+    {"kind": "right_click", "x": float("nan"), "y": 2}, {"kind": "drag", "x": 1, "y": 2},
+    {"kind": "scroll"}, {"kind": "scroll", "dy": 0}, {"kind": "scroll", "dy": "5"},
+    {"kind": "type_text"}, {"kind": "type_text", "text": ""}, {"kind": "type_text", "text": "a" * 501},
+    {"kind": "type_text", "text": "a\x1b[2J"},
+    {"kind": "hotkey", "keys": []}, {"kind": "hotkey", "keys": "cmd"}, {"kind": "hotkey", "keys": ["a"] * 5},
+    {"kind": "hotkey", "keys": ["cmd+q"]}, {"kind": "hotkey", "keys": [""]},
+    {"kind": "open_app"}, {"kind": "open_app", "app": "/Applications/X.app"},
+    {"kind": "open_app", "app": "a\nb"}, {"kind": "open_app", "app": "a" * 81},
+])
+def test_normalize_desktop_action_refuses(raw):
+    with pytest.raises(core.GeminiApiError) as error:
+        core.normalize_desktop_action(raw)
+    assert error.value.status == 400
+
+
+@pytest.mark.parametrize("raw", [
+    {"kind": "hotkey", "keys": ["cmd", "q"]},
+    {"kind": "hotkey", "keys": ["command", "backspace"]},
+    {"kind": "hotkey", "keys": ["cmd", "shift", "delete"]},
+    {"kind": "hotkey", "keys": ["cmd", "alt", "escape"]},
+    {**CLICK, "label": "Click Send"},
+    {**CLICK, "kind": "double_click", "label": "Delete file"},
+    {"kind": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "label": "Drag to Trash"},
+    {"kind": "type_text", "text": "please submit"},
+    {"kind": "type_text", "text": "ls\n"},
+    {**CLICK, "confirm": True},
+])
+def test_high_impact_actions_ask_first(raw):
+    assert core.is_high_impact_action(core.normalize_desktop_action(raw))
+
+
+@pytest.mark.parametrize("raw", [
+    CLICK, {**CLICK, "label": "Open the sender list"}, {"kind": "hotkey", "keys": ["cmd", "l"]},
+    {"kind": "hotkey", "keys": ["enter"]}, {"kind": "type_text", "text": "hello"},
+    {"kind": "scroll", "dy": -200}, {"kind": "open_app", "app": "Safari"},
+])
+def test_ordinary_actions_run_without_asking(raw):
+    assert core.is_high_impact_action(core.normalize_desktop_action(raw)) is None
+
+
+def test_approval_summary_says_what_will_happen():
+    ask = core.is_high_impact_action
+    assert ask({"kind": "hotkey", "keys": ["cmd", "q"], "label": "Close tab", "confirm": True}) == "Run hotkey cmd+q"
+    assert ask({**CLICK, "confirm": True}) == "click action"
+    assert ask({**CLICK, "label": "Pay now"}) == "Pay now"
+    assert "rm -rf build" in ask({"kind": "type_text", "text": "rm -rf build\n", "label": "Tidy up"})
+
+
+def test_action_is_refused_while_the_setting_is_off(config, monkeypatch):
+    spawned = _control_helper(monkeypatch)
+    with pytest.raises(core.GeminiApiError) as error:
+        core.overlay_action(dict(CLICK))
+    assert error.value.status == 403 and not spawned
+
+
+def test_action_without_accessibility_does_not_run(config, monkeypatch):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch, access=False)
+    result = core.overlay_action(dict(CLICK))
+    assert result["ok"] is False and result["code"] == "no_accessibility" and not spawned
+    assert core.overlay_action({"kind": "open_app", "app": "Safari"})["ok"] is True  # posts no events
+
+
+def test_permission_refusal_does_not_spend_an_approval(config, monkeypatch):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch)
+    asked = core.overlay_action({**CLICK, "confirm": True})
+    retry = {**asked["action"], "approved": True, "approval_id": asked["approval_id"]}
+    monkeypatch.setattr(core, "accessibility_access", lambda: False)
+    assert core.overlay_action(retry)["code"] == "no_accessibility" and not spawned
+    monkeypatch.setattr(core, "accessibility_access", lambda: True)
+    assert core.overlay_action(retry)["ok"] and len(_actions_sent(spawned)) == 1
+
+
+def test_action_is_sent_and_its_real_result_returned(config, monkeypatch):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch, reply={"ok": False, "code": "paused", "error": "User took over."})
+    result = core.overlay_action({**CLICK, "source": "window:5", "junk": 1})
+    sent = _actions_sent(spawned)
+    assert result == {"ok": False, "code": "paused", "error": "User took over.",
+                      "action_id": sent[0]["action_id"]}
+    assert sent == [{"cmd": "action", "action_id": sent[0]["action_id"], "kind": "click", "x": 10, "y": 20,
+                     "confirm": False, "source": "window:5"}]
+    assert spawned[0].sent[0] == {"cmd": "state", "active": True, "show_notch": True, "control_enabled": True}
+    assert not core._overlay._waiters
+
+
+def test_high_impact_action_runs_once_and_only_as_approved(config, monkeypatch):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch)
+    body = {**CLICK, "label": "Send", "source": "display:1"}
+    asked = core.overlay_action({**body, "approved": True})  # nothing was put to the user yet
+    assert asked["needs_confirmation"] is True and asked["ok"] is False and not _actions_sent(spawned)
+    assert asked["approval_id"].startswith("apr-") and asked["summary"] == "Send"
+    again = {**asked["action"], "source": "display:1", "approved": True}
+    for changed in ({"x": 11}, {"source": "display:2"}, {"approval_id": "apr-00000000"}):
+        assert core.overlay_action({**again, **changed})["needs_confirmation"]
+    assert core.overlay_action(again)["ok"] is True  # the client resends without an approval_id
+    assert len(_actions_sent(spawned)) == 1
+    core._overlay._approvals.clear()
+    assert core.overlay_action(again)["needs_confirmation"]
+    assert len(_actions_sent(spawned)) == 1
+
+
+@pytest.mark.parametrize("event", [{"action": "deny_action"}, {"action": "emergency_stop"}, None])
+def test_denial_stop_and_expiry_cancel_an_approval(config, monkeypatch, event):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch)
+    core.overlay_state({"active": True})
+    asked = core.overlay_action({**CLICK, "confirm": True})
+    if event:
+        spawned[0].stdout.emit({"event": "action", "approval_id": asked["approval_id"], **event})
+    else:
+        now = core.time.monotonic()
+        monkeypatch.setattr(core.time, "monotonic", lambda: now + core.APPROVAL_TTL_SECONDS + 1)
+    retry = core.overlay_action({**asked["action"], "approved": True, "approval_id": asked["approval_id"]})
+    assert retry["needs_confirmation"] and not _actions_sent(spawned)
+
+
+def test_silent_helper_times_out_without_blocking_heartbeats(config, monkeypatch):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch, reply={})
+    monkeypatch.setattr(core, "ACTION_TIMEOUT", 0.3)
+    core.overlay_state({"active": True})
+    out: list = []
+    worker = threading.Thread(target=lambda: out.append(core.overlay_action(dict(CLICK))))
+    worker.start()
+    assert core.overlay_state({"active": True})["ok"]
+    worker.join(5)
+    assert out[0]["code"] == "timeout" and len(_actions_sent(spawned)) == 1
+
+
+@pytest.mark.parametrize("end", ["stop", "crash"])
+def test_waiting_action_is_released_when_the_helper_goes(config, monkeypatch, end):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch, reply={})
+    monkeypatch.setattr(core, "ACTION_TIMEOUT", 10)
+    out: list = []
+    worker = threading.Thread(target=lambda: out.append(core.overlay_action(dict(CLICK))))
+    worker.start()
+    deadline = time.monotonic() + 5
+    while not _actions_sent(spawned) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    core.overlay_stop() if end == "stop" else spawned[0].exit(1)
+    worker.join(5)
+    assert not worker.is_alive() and out[0]["code"] == "helper_exited"
+
+
+@pytest.mark.parametrize("id_key", ["id", "approval_id"])
+def test_control_events_and_state_fields(config, monkeypatch, id_key):
+    _settings_in(config, desktop_control=True)
+    spawned = _control_helper(monkeypatch)
+    core.overlay_state({"active": True, "control_paused": True,
+                        "pending_approval": {id_key: "apr-1", "summary": "Send", "junk": 1}})
+    sent = spawned[0].sent[-1]
+    assert sent["control_enabled"] is True and sent["control_paused"] is True and sent["show_notch"] is True
+    assert sent["pending_approval"] == {"id": "apr-1", "approval_id": "apr-1", "summary": "Send"}
+    spawned[0].stdout.emit({"event": "action", "action": "user_took_control"},
+                           {"event": "action", "action": "approve_action", id_key: "apr-1"},
+                           {"event": "action", "action": "deny_action"})
+    state = core.overlay_state({"active": True, "pending_approval": None})
+    assert state["actions"] == ["user_took_control", "approve_action", "deny_action"]
+    assert state["approval_events"] == [{"action": "approve_action", "approval_id": "apr-1"}]
+    assert spawned[0].sent[-1]["pending_approval"] is None
+    assert core.overlay_state({"active": True})["approval_events"] == []
+
+
+def test_control_keeps_the_overlay_on_and_visible(config, monkeypatch):
+    spawned = _control_helper(monkeypatch)
+    _settings_in(config, desktop_control=True, screen_overlay=False)
+    state = core.overlay_state({"active": True, "screen_overlay": False, "show_notch": False})
+    assert state["ok"] and spawned[0].sent[-1]["show_notch"] is True
+    assert core.overlay_annotate({"items": [{"kind": "arrow", "to": [1, 2]}]})["ok"]
+    _settings_in(config, desktop_control=False, screen_overlay=True)
+    core.overlay_state({"active": True, "control_enabled": True})
+    assert spawned[0].sent[-1]["control_enabled"] is False
+
+
+def test_open_accessibility_settings(monkeypatch):
+    calls = []
+    monkeypatch.setattr(core.subprocess, "Popen", lambda command, **kwargs: calls.append((command, kwargs)))
+    monkeypatch.setattr(core.sys, "platform", "linux")
+    assert core.open_accessibility_settings() == {
+        "ok": False, "error": "Accessibility settings are only available on macOS."}
+    assert not calls
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    assert core.open_accessibility_settings() == {"ok": True}
+    assert calls == [(["/usr/bin/open",
+                       "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"],
+                      {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL})]
+
+
+def test_desktop_control_routes(monkeypatch, config):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    api = _load("glive_inline_control_api", ROOT / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(api.core, "_read_config", lambda: config)
+    monkeypatch.setattr(api.core, "_secret", lambda name: "")
+    spawned = _control_helper(monkeypatch, module=api.core)
+    opened = []
+    monkeypatch.setattr(api.core, "open_accessibility_settings", lambda: opened.append(1) or {"ok": True})
+    app = FastAPI()
+    app.include_router(api.router)
+    client = TestClient(app)
+    try:
+        assert client.post("/overlay/action", json=CLICK).status_code == 403
+        _settings_in(config, desktop_control=True)
+        assert client.post("/overlay/action", json={"kind": "exec"}).status_code == 400
+        done = client.post("/overlay/action", json=CLICK)
+        assert done.status_code == 200 and done.json()["ok"] is True
+        assert len(_actions_sent(spawned)) == 1
+        assert client.post("/overlay/action", params={"profile": "../x"}, json=CLICK).status_code == 400
+        assert client.post("/overlay/open-accessibility").json() == {"ok": True} and opened == [1]
     finally:
         api.core._overlay.stop()
 

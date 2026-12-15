@@ -114,6 +114,16 @@ async def overlay_annotate(body: dict[str, Any], profile: Optional[str] = None) 
     return await _call(core.overlay_annotate, body, body.get("profile") or profile)
 
 
+@router.post("/overlay/action")
+async def overlay_action(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
+    return await _call(core.overlay_action, body, body.get("profile") or profile)
+
+
+@router.post("/overlay/open-accessibility")
+async def open_accessibility() -> dict[str, Any]:
+    return await _call(core.open_accessibility_settings)
+
+
 @router.post("/overlay/clear")
 async def overlay_clear() -> dict[str, Any]:
     return await _call(core.overlay_clear)

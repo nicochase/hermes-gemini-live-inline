@@ -1,5 +1,5 @@
 name: gemini-live-inline
-version: 0.1.6
+version: 0.2.0
 manifest_version: 2
 api_version: 1
 description: "Inline Gemini Live voice and vision for Hermes: talk in the open chat, share screen or camera, delegate work to your agent. Bring your own Gemini API key."
@@ -40,6 +40,11 @@ config_schema:
     default: true
     label: "Screen notch & drawing"
     description: "Show floating call notch and let Gemini draw arrows, highlights, and labels on your shared screen (macOS)."
+  desktop_control:
+    type: bool
+    default: false
+    label: "Desktop control (Skydive mode)"
+    description: "Skydive mode: allow Gemini to click, type, scroll, and open apps on your shared macOS screen. Requires macOS Accessibility permission."
   thinking_level:
     type: str
     default: minimal
@@ -70,7 +75,7 @@ config_schema:
     type: str
     default: engine_first
     label: "Delegation"
-    description: "engine_first sends every task and question to your agent; balanced lets the voice answer chit-chat and general knowledge itself."
+    description: "engine_first delegates work and questions to your agent. balanced lets the voice answer general questions. With Skydive enabled, both modes handle direct screen interactions locally."
     choices: [engine_first, balanced]
   default_video_mode:
     type: str

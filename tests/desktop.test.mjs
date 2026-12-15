@@ -34,7 +34,8 @@ function screenOverlaySwitch(document) {
     .find(button => button.getAttribute('aria-label') === 'Screen notch & drawing')
 }
 
-async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings, fullSettings = false, overlay = false } = {}) {
+async function mount(t, { draft = false, screen = false, claimed = true, steerResult, settings, fullSettings = false,
+  overlay = false, activeQuick = false, accessibility = null } = {}) {
   const dom = new JSDOM('<main></main>')
   const priorWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   globalThis.window = dom.window
@@ -47,6 +48,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   const composer = [], calls = [], frames = [], logs = []
   const overlayRequests = []
   let annotationCount = 0
+  let approvalId = 0
   let saved = settings
   const profile = 'assistant'
   const name = process.env.TEST_AGENT_DISPLAY_NAME || 'Demo Assistant'
@@ -122,7 +124,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
     onDispose(fn) { dispose = fn },
     onEvent(type, fn) { assert.equal(type, '*'); eventListener = fn; return () => { eventListener = null } },
     async rest(path, opts) {
-      if (path.startsWith('/status')) return { key_found: true, settings: saved }
+      if (path.startsWith('/status')) return { key_found: true, settings: saved, accessibility_granted: accessibility }
       if (path.startsWith('/settings')) {
         const { profile, ...patch } = opts.body
         saves.push({ profile, ...patch })
@@ -131,11 +133,21 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
       if (path.startsWith('/profiles')) return rows
       if (path.startsWith('/session')) return {
         token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off', overlay_supported: Boolean(overlay),
+        desktop_control: saved?.desktop_control ?? false, accessibility_granted: accessibility,
       }
       if (path.startsWith('/overlay/')) {
         overlayRequests.push({ path, method: opts.method, body: JSON.parse(JSON.stringify(opts.body)) })
         if (overlay === 'missing') throw new Error('404')
         if (path.startsWith('/overlay/annotate')) return { ok: true, count: annotationCount = 2, drawn: 2 }
+        if (path.startsWith('/overlay/action')) {
+          const { approved, kind, x, y, approval_id } = opts.body
+          if (approved) {
+            assert.equal(approval_id, `approval-${approvalId}`)
+            return { ok: true, kind }
+          }
+          return { ok: false, needs_confirmation: true, approval_id: `approval-${++approvalId}`,
+            summary: 'Click the selected button', action: { kind, x, y } }
+        }
         if (path.startsWith('/overlay/clear') || path.startsWith('/overlay/stop')) annotationCount = 0
         return { ok: true, count: annotationCount, actions: [] }
       }
@@ -158,29 +170,35 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
   if (fullSettings) {
     root.render(settingsPage.render())
     await until(() => document.querySelector('.gli-savenote')?.textContent === 'No unsaved changes')
-    return { document, saves }
+    return { document, saves, overlayRequests }
   }
-  if (settings) {
-    root.render(contributions.find(row => row.id === 'trigger').render())
+  const trigger = () => contributions.find(row => row.id === 'trigger').render()
+  const openQuick = async () => {
     await until(() => document.querySelector('.gli-trigger-chevron'))
     document.querySelector('.gli-trigger-chevron').click()
     await until(() => document.querySelector('.gli-quick-timing button:enabled'))
-    return { document, saves }
   }
-  root.render(contributions.find(row => row.id === 'live-strip').render())
+  if (settings && !activeQuick) {
+    root.render(trigger())
+    await openQuick()
+    return { document, saves, overlayRequests }
+  }
+  const strip = contributions.find(row => row.id === 'live-strip').render()
+  root.render(activeQuick ? React.createElement(React.Fragment, null, trigger(), strip) : strip)
   command('toggle')
   const snapshot = () => stores.find(store => store.get()?.phase)?.get()
   await until(() => snapshot()?.phase === 'listening' && document.querySelector('.gli-strip'))
+  if (activeQuick) await openQuick()
   const speak = text => socket.message({ serverContent: { inputTranscription: { text } } })
   const model = text => socket.message({ serverContent: { outputTranscription: { text } } })
   const ask = () => socket.message({ toolCall: { functionCalls: [{ id: 'ask', name: 'ask_hermes', args: { request: 'Review it' } }] } })
-  return { command, composer, calls, document, state, name, logs, frames, speak, model, ask, snapshot, overlayRequests,
+  return { command, composer, calls, document, state, name, logs, frames, speak, model, ask, snapshot, overlayRequests, saves,
     message: data => socket.message(data), event: evt => eventListener(evt) }
 }
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.1\.6/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.0/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
@@ -205,6 +223,41 @@ test('the quick menu saves the screen notch switch to the selected profile', asy
   assert.deepEqual(saves, [{ profile: 'assistant', screen_overlay: false }])
 })
 
+test('the quick Skydive switch saves per profile and opens macOS Accessibility Settings', async t => {
+  const { document, saves, overlayRequests } = await mount(t, { settings: {}, accessibility: false })
+  const toggle = document.querySelector('[role="switch"][aria-label="Control Mac (Skydive)"]')
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  assert.equal(toggle.closest('label').previousElementSibling, screenOverlaySwitch(document).closest('label'))
+  assert.equal(document.querySelector('.gli-permission'), null)
+  toggle.click()
+  await until(() => saves.length === 1 && document.querySelector('.gli-permission-link'))
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
+  assert.deepEqual(saves, [{ profile: 'assistant', desktop_control: true }])
+  assert.match(document.querySelector('.gli-permission').textContent, /macOS Accessibility permission needed/)
+  document.querySelector('.gli-permission-link').click()
+  await until(() => overlayRequests.length === 1)
+  assert.deepEqual(overlayRequests[0], { path: '/overlay/open-accessibility?profile=assistant', method: 'POST', body: {} })
+})
+
+test('enabling Skydive during a call reconnects and exposes Pause and Resume', async t => {
+  const h = await mount(t, { settings: {}, activeQuick: true, overlay: true, screen: true })
+  const toggle = h.document.querySelector('[role="switch"][aria-label="Control Mac (Skydive)"]')
+  const control = () => h.document.querySelector('.gli-row2 [data-tone="cyan"], .gli-row2 [data-tone="amber"]')
+  assert.equal(control(), null)
+  toggle.click()
+  await until(() => control()?.textContent === 'Controlling · Pause')
+  assert.equal(h.frames.filter(frame => frame.setup).length, 2)
+  control().click()
+  await until(() => control()?.textContent === 'Paused · Resume')
+  assert.equal(h.snapshot().controlPaused, true)
+  control().click()
+  await until(() => control()?.textContent === 'Controlling · Pause')
+  assert.equal(h.snapshot().controlPaused, false)
+  toggle.click()
+  await until(() => control() === null && h.frames.filter(frame => frame.setup).length === 3)
+  assert.deepEqual(h.saves, [{ profile: 'assistant', desktop_control: true }, { profile: 'assistant', desktop_control: false }])
+})
+
 test('the Vision & Screen Capture card saves the screen notch switch per profile', async t => {
   const { document, saves } = await mount(t, { fullSettings: true, settings: { screen_overlay: false } })
   const toggle = screenOverlaySwitch(document)
@@ -220,6 +273,46 @@ test('the Vision & Screen Capture card saves the screen notch switch per profile
   assert.deepEqual(saves, [{ profile: 'assistant', screen_overlay: true }])
 })
 
+test('the Vision & Screen Capture card shows Accessibility status and saves Skydive', async t => {
+  const { document, saves } = await mount(t, { fullSettings: true, settings: {}, accessibility: true })
+  const toggle = document.querySelector('[role="switch"][aria-label="Control Mac (Skydive mode)"]')
+  const card = toggle.closest('section')
+  assert.match(card.textContent, /Move the mouse to pause except during approval\. Double-tap Esc to stop at any time\./)
+  assert.equal(card.querySelector('.gli-permission .gli-chip').textContent, 'Granted')
+  toggle.click()
+  await until(() => document.querySelector('.gli-savebar button:enabled'))
+  document.querySelector('.gli-savebar button').click()
+  await until(() => saves.length === 1 && document.querySelector('.gli-savebar button:disabled'))
+  assert.deepEqual(saves, [{ profile: 'assistant', desktop_control: true }])
+})
+
+test('the live strip shows the pending action and wires Allow and Deny to desktop control', async t => {
+  const h = await mount(t, { settings: { desktop_control: true }, activeQuick: true, overlay: true, screen: true })
+  const pending = () => h.document.querySelector('[aria-label="Confirm desktop action"]')
+  const tool = id => h.message({ toolCall: { functionCalls: [{ id, name: 'desktop_action',
+    args: { kind: 'click', x: 200, y: 500, profile: 'other' } }] } })
+  const requests = () => h.overlayRequests.filter(request => request.path === '/overlay/action?profile=assistant')
+  tool('allow')
+  await until(pending)
+  assert.match(pending().textContent, /Click the selected button/)
+  assert.deepEqual([...pending().querySelectorAll('button')].map(button => button.textContent), ['Allow', 'Deny'])
+  assert.ok(h.overlayRequests.some(({ body }) => body.pending_approval?.id === 'approval-1'))
+  pending().querySelector('[data-tone="emerald"]').click()
+  await until(() => !pending() && requests().length === 2)
+  assert.deepEqual(requests().map(({ body }) => body), [
+    { kind: 'click', x: 200, y: 500, approved: false, source: 'display:1' },
+    { kind: 'click', x: 200, y: 500, approved: true, approval_id: 'approval-1', source: 'display:1' },
+  ])
+  tool('deny')
+  await until(pending)
+  pending().querySelector('[data-tone="rose"]').click()
+  await until(() => !pending())
+  assert.equal(requests().length, 3)
+  assert.equal(h.frames.findLast(frame => frame.clientContent).clientContent.turns[0].parts[0].text,
+    '[Action denied by user — do not retry it.]')
+  assert.deepEqual(h.composer, [])
+})
+
 test('the call shows and clears a drawing count through the scoped overlay routes', async t => {
   const h = await mount(t, { screen: true, overlay: true })
   const requests = h.overlayRequests
@@ -228,6 +321,7 @@ test('the call shows and clears a drawing count through the scoped overlay route
   assert.deepEqual(requests.find(request => request.path === '/overlay/state?profile=assistant'), {
     path: '/overlay/state?profile=assistant', method: 'POST', body: {
       active: true, bot_name: h.name, phase: 'listening', muted: false, source: 'display:1', sharing: true, show_notch: true,
+      control_enabled: false, control_paused: false, pending_approval: null,
     },
   })
   const items = [{ kind: 'arrow', to: [300, 400] }, { kind: 'box', box: [280, 380, 320, 420] }]

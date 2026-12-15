@@ -52,6 +52,10 @@ const IDLE_STATE = {
   screenSource: null,
   annotationCount: 0,
   screenOverlay: true,
+  desktopControl: false,
+  controlPaused: false,
+  accessibilityGranted: null,
+  pendingApproval: null,
   screenSources: { displays: [], windows: [], loading: false, error: null },
   webcamReady: false
 }
@@ -201,6 +205,18 @@ const CSS = `
 .gli-pill:hover { color: var(--ui-text-primary, #f2f2f2); }
 .gli-pill[aria-pressed='true'] { background: color-mix(in srgb, var(--portal-raw-accent, #0000f2) 38%, transparent); color: var(--ui-text-primary, #f2f2f2); }
 .gli-pill[data-tone='rant'][aria-pressed='true'] { background: color-mix(in srgb, #fbbf24 24%, transparent); color: #fbbf24; }
+.gli-pill[data-tone='cyan'] { --gli-pill-tone: #22d3ee; }
+.gli-pill[data-tone='amber'] { --gli-pill-tone: #fbbf24; }
+.gli-pill[data-tone='emerald'] { --gli-pill-tone: #34d399; }
+.gli-pill[data-tone='rose'] { --gli-pill-tone: #fb7185; }
+.gli-pill[data-tone]:not([data-tone='rant']) { background: color-mix(in srgb, var(--gli-pill-tone) 14%, transparent); color: var(--gli-pill-tone); }
+.gli-pill[data-tone]:not([data-tone='rant']):hover { background: color-mix(in srgb, var(--gli-pill-tone) 24%, transparent); }
+.gli-approval { padding: 4px 6px; border-radius: 8px; background: color-mix(in srgb, #fbbf24 9%, transparent); }
+.gli-approval > span { flex: 1; overflow-wrap: anywhere; }
+.gli-permission { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.gli-permission > .gli-chip { flex: 0 0 auto; }
+.gli-permission > .gli-chip[data-needed] { color: #fbbf24; background: color-mix(in srgb, #fbbf24 16%, transparent); }
+.gli-permission-link { border: 0; padding: 0; background: transparent; color: #fbbf24; cursor: pointer; font: inherit; text-decoration: underline; }
 
 .gli-rant { border-radius: 8px; padding: 6px 8px; background: color-mix(in srgb, #fbbf24 9%, transparent); border: 1px solid color-mix(in srgb, #fbbf24 30%, transparent); }
 .gli-rant-count { color: #fbbf24; font-size: 0.6875rem; font-variant-numeric: tabular-nums; }
@@ -441,6 +457,7 @@ function getEngine(target = captureTarget()) {
     },
     overlayState: (body, pf) => postOverlay('/overlay/state', body, pf?.profile || callProfile),
     overlayAnnotate: (body, pf) => postOverlay('/overlay/annotate', body, pf?.profile || callProfile),
+    overlayAction: ({ profile: _modelProfile, ...body }, pf) => postOverlay('/overlay/action', body, pf?.profile || callProfile),
     overlayClear: () => postOverlay('/overlay/clear', {}),
     overlayStop: () => postOverlay('/overlay/stop', {}),
     getBotName: () => botName(callProfile, $profiles.get()),
@@ -739,6 +756,41 @@ function Pill({ label, onClick, pressed, tone }) {
     onClick,
     type: 'button',
     children: label
+  })
+}
+
+function AccessibilityStatus({ granted, quick, profile }) {
+  const needed = granted === false
+  const open = async () => {
+    try {
+      const result = await postScoped(pluginCtx, '/overlay/open-accessibility', {}, profile)
+      if (result?.ok === false) throw new Error(result.error || 'Could not open Accessibility Settings.')
+    } catch (error) {
+      fail(error)
+    }
+  }
+
+  if (quick) {
+    return jsxs('div', {
+      className: 'gli-permission',
+      children: [
+        jsx('span', { className: 'gli-warning', children: 'macOS Accessibility permission needed.' }),
+        jsx('button', { className: 'gli-permission-link', onClick: open, type: 'button', children: 'Open Accessibility Settings' })
+      ]
+    })
+  }
+
+  return jsxs('div', {
+    className: 'gli-permission',
+    children: [
+      jsx('span', { className: 'gli-label', children: 'macOS Accessibility' }),
+      needed || granted ? jsx('span', {
+        className: 'gli-chip',
+        'data-needed': needed ? '' : undefined,
+        children: needed ? 'Permission needed' : 'Granted'
+      }) : jsx('span', { className: 'gli-hint', children: 'Status unavailable' }),
+      needed ? jsx(Pill, { label: 'Open Accessibility Settings', onClick: open }) : null
+    ]
   })
 }
 
@@ -1195,9 +1247,11 @@ function LiveStrip() {
   const toggleExpanded = () => setExpanded(current => !current)
 
   const speaking = state.phase === 'speaking'
-  const fps = `${state.videoFps || 1}fps`
-  const fpsText = `${state.videoFps || 1} fps`
   const sharing = state.videoMode === 'screen'
+  const savedFps = state.videoFps || 1
+  const videoFps = sharing && state.desktopControl && !state.controlPaused ? Math.max(savedFps, 2) : savedFps
+  const fps = `${videoFps}fps`
+  const fpsText = `${videoFps} fps`
   const sourceLabel = sharing ? sourceName(state.screenSource) : ''
   const stream = state.webcamReady && state.videoMode === 'webcam' ? engine?.getWebcamStream() : null
   const feed = { frame: state.previewDataUrl, mirrored: state.videoMode === 'webcam', stream }
@@ -1210,6 +1264,12 @@ function LiveStrip() {
   const muteLabel = state.muted ? 'Unmute mic' : 'Mute mic'
   const userText = state.userTranscript?.trim() || ''
   const modelText = state.modelTranscript?.trim() || ''
+  const pending = state.pendingApproval
+  const decide = allow => whenLive(async live => {
+    if (live.getState().pendingApproval?.id !== pending.id) return
+    const result = await live.approvePendingAction(allow)
+    if (result?.ok === false && !result.needs_confirmation) throw new Error(result.error || 'Desktop action failed.')
+  })
 
   const strip = jsxs('div', {
     className: 'gli-strip',
@@ -1327,6 +1387,11 @@ function LiveStrip() {
             label: `Clear drawings (${state.annotationCount})`,
             onClick: () => whenLive(live => live.clearAnnotations())
           }) : null,
+          state.desktopControl ? jsx(Pill, {
+            label: state.controlPaused ? 'Paused · Resume' : 'Controlling · Pause',
+            tone: state.controlPaused ? 'amber' : 'cyan',
+            onClick: () => whenLive(live => state.controlPaused ? live.resumeControl() : live.pauseControl())
+          }) : null,
           jsx('button', {
             'aria-expanded': voicePickerOpen,
             className: 'gli-pill',
@@ -1339,6 +1404,16 @@ function LiveStrip() {
           jsx(Pill, { label: 'Rant Lock', onClick: toggleRantLock, pressed: state.rantLock, tone: 'rant' })
         ]
       }),
+      state.desktopControl && pending ? jsxs('div', {
+        className: 'gli-row gli-approval',
+        role: 'group',
+        'aria-label': 'Confirm desktop action',
+        children: [
+          jsx('span', { 'aria-live': 'polite', children: pending.summary }),
+          jsx(Pill, { label: 'Allow', onClick: () => decide(true), tone: 'emerald' }),
+          jsx(Pill, { label: 'Deny', onClick: () => decide(false), tone: 'rose' })
+        ]
+      }) : null,
       state.rantLock && state.rantBuffer ? jsx(RantPreview, { text: state.rantBuffer, words: state.rantWordCount }) : null,
       // Rant Lock shows the buffered words itself.
       !state.rantLock && (userText || modelText) ? jsx(LiveCaptions, { agentName, modelText, userText }) : null,
@@ -1423,6 +1498,7 @@ const SETTING_DEFAULTS = {
   instructions: '',
   proactive_video: true,
   screen_overlay: true,
+  desktop_control: false,
   default_video_mode: 'off',
   video_fps: 1,
   screen_max_width: 1280,
@@ -1443,6 +1519,7 @@ const SETTING_LABELS = {
   instructions: 'Voice instructions',
   proactive_video: 'Proactive video',
   screen_overlay: 'Screen notch & drawing',
+  desktop_control: 'Control Mac (Skydive)',
   default_video_mode: 'Default video on call start',
   video_fps: 'Video frame rate',
   screen_max_width: 'Screen resolution',
@@ -2120,6 +2197,13 @@ function SettingsPage() {
             label: 'Screen notch & drawing',
             onChange: value => set('screen_overlay', value)
           }, 'screen-overlay'),
+          jsx(Toggle, {
+            checked: form.desktop_control,
+            hint: 'Let Gemini click, type, scroll, and open apps on your shared macOS screen. Move the mouse to pause except during approval. Double-tap Esc to stop at any time.',
+            label: 'Control Mac (Skydive mode)',
+            onChange: value => set('desktop_control', value)
+          }, 'desktop-control'),
+          jsx(AccessibilityStatus, { granted: status?.accessibility_granted, profile }, 'accessibility'),
           jsx(Choice, {
             label: 'Default video on call start',
             onChange: value => set('default_video_mode', value),
@@ -2191,6 +2275,7 @@ function SettingsPage() {
 const QUICK_SWITCHES = [
   ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
   ['screen_overlay', 'Screen notch & drawing', 'Show the call pill and allow drawings on your shared screen'],
+  ['desktop_control', SETTING_LABELS.desktop_control, 'Let Gemini operate your shared macOS screen'],
   ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
   ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
 ]
@@ -2217,6 +2302,8 @@ const QUICK_TIMING = [
 // The composer's pre-call settings. Every control saves as it is clicked.
 function QuickSettingsMenu({ close, connection, profile }) {
   const agentName = botName(profile, useValue($profiles))
+  const liveState = useValue($state)
+  const callProfile = useValue($callProfile)
   const [status, setStatus] = useState(null)
   const [listed, setListed] = useState([])
   // Clicked values still being saved, shown over the confirmed ones.
@@ -2228,6 +2315,8 @@ function QuickSettingsMenu({ close, connection, profile }) {
   const latest = useRef({})
   const form = { ...savedSettings(status), ...pending }
   const ready = Boolean(status)
+  const onCall = liveState.active && callProfile === profile && callConnection === connection
+  const accessibility = (onCall ? liveState.accessibilityGranted : null) ?? status?.accessibility_granted
 
   // A rejected save can change the selected voice while its sample is playing.
   useEffect(() => player.stop, [form.voice])
@@ -2299,6 +2388,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
         if (call && engine === call && call.getState().active) {
           if (key === 'voice') void Promise.resolve(call.setVoice(value)).catch(fail)
           if (key === 'proactive_video') void Promise.resolve(call.setProactiveVideo(value)).catch(fail)
+          if (key === 'desktop_control') void Promise.resolve(call.refreshDesktopControl(value)).catch(fail)
         }
 
         if (started === generation.current) {
@@ -2383,7 +2473,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           })
         ]
       }),
-      ...QUICK_SWITCHES.map(([key, label, hint]) =>
+      ...QUICK_SWITCHES.flatMap(([key, label, hint]) => [
         jsxs(
           'label',
           {
@@ -2403,8 +2493,11 @@ function QuickSettingsMenu({ close, connection, profile }) {
             ]
           },
           key
-        )
-      ),
+        ),
+        ...(key === 'desktop_control' && form.desktop_control && accessibility === false
+          ? [jsx(AccessibilityStatus, { granted: false, quick: true, profile }, 'accessibility')]
+          : [])
+      ]),
       ...QUICK_SEGMENTS.map(([key, label, options]) =>
         jsxs(
           'div',
@@ -2462,7 +2555,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.6' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.0' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

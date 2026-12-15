@@ -30,9 +30,13 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const INLINE_LIVE_SOCKET = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained'
 const INLINE_LIVE_TOOLS = new Set(['ask_hermes', 'steer_hermes', 'cancel_hermes'])
-const INLINE_DRAWING_TOOLS = new Set(['annotate_screen', 'clear_annotations'])
+const INLINE_LOCAL_TOOLS = new Set(['annotate_screen', 'clear_annotations', 'desktop_action'])
 const OVERLAY_HEARTBEAT_MS = 1500
-const OVERLAY_STATE_KEYS = ['phase', 'muted', 'videoMode', 'screenSource', 'activeDelegation']
+const POST_ACTION_FRAME_MS = 180
+const OVERLAY_STATE_KEYS = ['phase', 'muted', 'videoMode', 'screenSource', 'activeDelegation',
+  'desktopControl', 'controlPaused', 'pendingApproval']
+const CONTROL_DISABLED_ERROR = 'Desktop control (Skydive mode) is off.'
+const CONTROL_PAUSED_ERROR = 'Control is paused because the user took control. Wait for the user to resume.'
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
 const INLINE_LIVE_CAPTION_LIMIT = 600
@@ -177,7 +181,7 @@ function createInlineMicEncoder(inputRate) {
 function createInlineLiveEngine(deps) {
   const {
     rest, rpc, submitToComposer, getFocusedSessionId, getFocusedProfile, createSession, onEvent, notify, onState,
-    overlayState, overlayAnnotate, overlayClear, overlayStop, getBotName,
+    overlayState, overlayAnnotate, overlayClear, overlayStop, overlayAction, getBotName,
     WebSocketImpl = globalThis.WebSocket,
     navigatorImpl = globalThis.navigator,
     AudioContextImpl = globalThis.AudioContext ?? globalThis.webkitAudioContext,
@@ -191,6 +195,7 @@ function createInlineLiveEngine(deps) {
     active: false, phase: 'idle', muted: false, videoMode: 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
     screenSource: null, screenSources: { displays: [], windows: [], loading: false, error: null },
     annotationCount: 0, screenOverlay: true,
+    desktopControl: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
     webcamReady: false,
     proactiveVideo: true, rantLock: false, rantBuffer: '', rantWordCount: 0,
     userTranscript: '', modelTranscript: '',
@@ -238,6 +243,7 @@ function createInlineLiveEngine(deps) {
     const overlayChanged = run?.overlayTimer != null && OVERLAY_STATE_KEYS.some(key =>
       Object.hasOwn(changes, key) && changes[key] !== state[key])
     Object.assign(state, changes)
+    if (capture?.timer != null && capture.fps !== captureFps(capture)) scheduleVideoPoll(capture)
     if (!disposed) onState?.(getState())
     if (overlayChanged) void syncOverlay(run)
   }
@@ -247,7 +253,7 @@ function createInlineLiveEngine(deps) {
   }
 
   function startOverlay(run) {
-    if (!run.screenOverlay || !overlayState || run.overlayTimer != null) return
+    if (!(run.screenOverlay || run.desktopControl) || !overlayState || run.overlayTimer != null) return
     run.overlayTimer = setIntervalImpl(() => { void syncOverlay(run, false) }, OVERLAY_HEARTBEAT_MS)
     void syncOverlay(run)
   }
@@ -268,18 +274,20 @@ function createInlineLiveEngine(deps) {
     run.overlayTimer = null
     run.overlayUnavailable = true
     run.screenOverlay = false
-    publish({ screenOverlay: false, annotationCount: 0 })
+    run.desktopControl = false
+    publish({ screenOverlay: false, annotationCount: 0, desktopControl: false, controlPaused: false, pendingApproval: null })
   }
 
   async function syncOverlay(run, refresh = true) {
     const timer = run.overlayTimer
-    if (disposed || live !== run || run.stopping || !run.screenOverlay || timer == null) return
+    if (disposed || live !== run || run.stopping || timer == null) return
     if (run.overlaySyncing) {
       run.overlayDirty ||= refresh
       return
     }
     run.overlaySyncing = true
     const revision = run.annotationRevision
+    const pending = state.pendingApproval
     try {
       const result = await overlayState({
         active: state.active,
@@ -288,7 +296,10 @@ function createInlineLiveEngine(deps) {
         muted: state.muted,
         source: overlaySource(),
         sharing: state.videoMode === 'screen',
-        show_notch: run.screenOverlay,
+        show_notch: Boolean(run.screenOverlay || run.desktopControl),
+        control_enabled: Boolean(run.desktopControl),
+        control_paused: state.controlPaused,
+        pending_approval: pending ? { id: pending.id, summary: pending.summary } : null,
       }, run.profileFields)
       if (live !== run || run.stopping || run.overlayTimer !== timer) return
       if (result?.supported === false) return disableUnavailableOverlay(run, timer)
@@ -296,7 +307,8 @@ function createInlineLiveEngine(deps) {
         publish({ annotationCount: result.count })
       }
       if (!result?.ok) return
-      for (const action of Array.isArray(result.actions) ? result.actions : []) {
+      const actions = Array.isArray(result.actions) ? result.actions : []
+      for (const action of actions) {
         if (run.stopping) break
         if (action === 'toggle_mute') setMuted(!state.muted)
         // The pill already cleared its canvas. Never replay a stale clear over a newer drawing.
@@ -304,7 +316,28 @@ function createInlineLiveEngine(deps) {
           void clearAnnotations().catch(() => {})
         }
         if (action === 'stop_call') void stop()
+        if (action === 'pause_control') pauseControl()
+        if (action === 'resume_control') resumeControl()
+        if (action === 'user_took_control') {
+          pauseControl()
+          sendText('[Control paused — the user moved their mouse and took control. Do not call desktop_action until they resume or ask.]')
+        }
+        if (action === 'emergency_stop') {
+          run.controlRevision += 1
+          run.annotationRevision += 1
+          publish({ controlPaused: true, annotationCount: 0, pendingApproval: null })
+          void syncOverlay(run)
+          sendText('[Emergency stop — the user double-tapped Escape. Stop all desktop actions immediately and acknowledge briefly.]')
+        }
       }
+      // Events identify the exact prompt acted on. Legacy actions apply to the prompt sent with this heartbeat.
+      const events = Array.isArray(result.approval_events) ? result.approval_events : []
+      const decision = state.pendingApproval && events.find(event => (event?.approval_id ?? event?.id) === state.pendingApproval.id &&
+        (event?.action === 'approve_action' || event?.action === 'deny_action'))
+      const action = decision?.action ?? (pending && pending === state.pendingApproval &&
+        actions.find(action => (action === 'approve_action' || action === 'deny_action') &&
+          !events.some(event => event?.action === action)))
+      if (action && !run.stopping) void approvePendingAction(action === 'approve_action')
     } catch (error) {
       // Transient failures can recover on the next heartbeat.
       if (Number(error?.status ?? error?.statusCode) === 404 || /\b404\b|\bnot found\b/i.test(error?.message ?? String(error))) {
@@ -333,6 +366,63 @@ function createInlineLiveEngine(deps) {
     if (result?.ok === false) throw new Error(result.error || 'Could not clear screen annotations')
     publishAnnotationCount(run, 0)
     void syncOverlay(run)
+  }
+
+  function pauseControl() {
+    if (!live?.desktopControl || live.stopping || state.controlPaused) return
+    live.controlRevision += 1
+    publish({ controlPaused: true })
+  }
+
+  function resumeControl() {
+    if (!live?.desktopControl || live.stopping || !state.controlPaused) return
+    publish({ controlPaused: false })
+  }
+
+  function recordActionRefusal(res) {
+    if (res?.code === 'no_accessibility') publish({ accessibilityGranted: false })
+    if (res?.code === 'paused') pauseControl()
+  }
+
+  function requestApproval(run, res, action, source) {
+    run.approvalRevision += 1
+    const pendingApproval = { id: res.approval_id ?? res.id, summary: res.summary, action: res.action ?? action, source }
+    publish({ pendingApproval })
+    return pendingApproval
+  }
+
+  async function approvePendingAction(allow) {
+    const run = live
+    const pending = state.pendingApproval
+    if (!run || run.stopping || !pending) return { ok: false, error: 'There is no pending desktop action.' }
+    const { controlRevision, approvalRevision } = run
+    publish({ pendingApproval: null })
+    if (!allow) {
+      sendText('[Action denied by user — do not retry it.]')
+      return { ok: true, approved: false }
+    }
+    if (state.controlPaused) return { ok: false, code: 'paused', error: CONTROL_PAUSED_ERROR }
+    try {
+      const res = await overlayAction({ ...pending.action, source: pending.source, approved: true,
+        approval_id: pending.id }, run.profileFields)
+      if (live === run && !run.stopping) {
+        if (res?.ok) {
+          schedulePostActionFrame(run)
+          sendText(`[User approved and executed: ${pending.summary}]`)
+        } else if (res?.needs_confirmation) {
+          // An expired or changed action needs a new decision, unless a newer prompt or stop superseded it.
+          if (run.desktopControl && !state.controlPaused && run.controlRevision === controlRevision &&
+              run.approvalRevision === approvalRevision) {
+            requestApproval(run, res, pending.action, pending.source)
+          }
+        } else {
+          recordActionRefusal(res)
+        }
+      }
+      return res ?? { ok: false, error: 'Desktop action failed.' }
+    } catch (error) {
+      return { ok: false, error: error?.message || 'Desktop action failed.' }
+    }
   }
 
   function report(message) {
@@ -1181,12 +1271,44 @@ function createInlineLiveEngine(deps) {
     }
   }
 
-  async function handleDrawingTool(connection, call) {
+  async function executeDesktopAction(run, args) {
+    if (!run.desktopControl || !overlayAction) {
+      return { status: 'disabled', error: CONTROL_DISABLED_ERROR }
+    }
+    if (state.controlPaused) return { status: 'paused', error: CONTROL_PAUSED_ERROR }
+    const source = overlaySource()
+    const revision = run.controlRevision
+    const res = await overlayAction({ ...args, source, approved: false }, run.profileFields)
+    if (live !== run || run.stopping) return
+    if (res?.needs_confirmation) {
+      if (!run.desktopControl) return { status: 'disabled', error: CONTROL_DISABLED_ERROR }
+      if (run.controlRevision !== revision || state.controlPaused) {
+        return { status: 'paused', error: CONTROL_PAUSED_ERROR }
+      }
+      const pending = requestApproval(run, res, args, source)
+      return { status: 'needs_confirmation', approval_id: pending.id, summary: pending.summary,
+        instruction: 'Ask the user to click Allow on the top pill or confirm.' }
+    }
+    if (res?.ok) {
+      schedulePostActionFrame(run)
+      return { status: 'executed', kind: res.kind ?? args.kind }
+    }
+    recordActionRefusal(res)
+    if (res?.code === 'no_accessibility') {
+      return { status: 'no_accessibility', error: res.error || 'macOS Accessibility permission is needed.' }
+    }
+    if (res?.code === 'paused') return { status: 'paused', error: res.error || 'User took control.' }
+    return { error: res?.error || 'Desktop action failed.' }
+  }
+
+  async function handleLocalTool(connection, call) {
     const run = connection.run
     const { id, name, args } = call
     let response
     try {
-      if (name === 'clear_annotations') {
+      if (name === 'desktop_action') {
+        response = await executeDesktopAction(run, args ?? {})
+      } else if (name === 'clear_annotations') {
         await clearAnnotations()
         response = { status: 'cleared', count: 0 }
       } else {
@@ -1212,13 +1334,13 @@ function createInlineLiveEngine(deps) {
     const run = connection.run
     for (const call of calls) {
       if (!call?.name) continue
-      if (INLINE_DRAWING_TOOLS.has(call.name)) {
-        run.drawingUtterance = utterance
+      if (INLINE_LOCAL_TOOLS.has(call.name)) {
+        run.localVisualUtterance = utterance
         if (call.id && run.toolIds.has(call.id)) {
           responses.push({ id: call.id, name: call.name, response: { status: 'duplicate' } })
         } else {
           if (call.id) run.toolIds.add(call.id)
-          void handleDrawingTool(connection, call)
+          void handleLocalTool(connection, call)
         }
         continue
       }
@@ -1419,7 +1541,7 @@ function createInlineLiveEngine(deps) {
     let assistantText = (spoken || modelText).trim()
     spoken = modelText = ''
     setBuffer('')
-    if (run.drawingUtterance === utterance) return
+    if (run.localVisualUtterance === utterance) return
     const sessionId = callSession(run)
     if (wasReadback || matchesReadback(run, contentWords(assistantText))) assistantText = ''
     if (!run.logAllTurns || (!userText && (!assistantText.replace(ACKNOWLEDGEMENT_PREFIX, '') ||
@@ -1463,11 +1585,11 @@ function createInlineLiveEngine(deps) {
         const followUp = asked && submittedUtterance === utterance && !readback && Boolean(input.trim())
         const lateInput = turnOpen && asked && !readback && !content.interrupted && !followUp
         const continuingInterruption = run.interruptedTurnTimer != null && run.interruptionHasSpeech
-        const afterDrawing = run.drawingUtterance === utterance && !asked && !pendingRant && !connection.rantLock
-        const newUtterance = followUp || (afterDrawing && content.interrupted && Boolean(input.trim())) ||
+        const afterLocalTool = run.localVisualUtterance === utterance && !asked && !pendingRant && !connection.rantLock
+        const newUtterance = followUp || (afterLocalTool && content.interrupted && Boolean(input.trim())) ||
           (!continuingInterruption && utteranceEnded && !lateInput && !run.finishInputSettle && input.trim())
         if (newUtterance) {
-          if (afterDrawing && state.rantBuffer) setBuffer('')
+          if (afterLocalTool && state.rantBuffer) setBuffer('')
           recoverInterruptedTurn(run)
           utterance += 1
           // A trailing clause during the tool acknowledgment belongs to the task
@@ -1496,7 +1618,7 @@ function createInlineLiveEngine(deps) {
         // An interruption can carry the last ASR chunk of the cancelled turn.
         // Recover those words even if Gemini never sends a turnComplete.
         if (!connection.rantLock && run.delegationMode === 'engine_first' && !asked &&
-          run.drawingUtterance !== utterance && state.rantBuffer.trim() &&
+          run.localVisualUtterance !== utterance && state.rantBuffer.trim() &&
           run.interruptedTurnTimer == null) {
           run.interruptionHasSpeech = Boolean(input?.trim())
           const settleMs = run.interruptionHasSpeech ? interruptionDelay(run) : (run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
@@ -1543,7 +1665,7 @@ function createInlineLiveEngine(deps) {
     const unfinished = !content?.inputTranscription?.finished && !/[.!?]\s*$/.test(state.rantBuffer)
     const overlapping = run.overlappingTurn === utterance && !asked && state.rantBuffer.trim()
     const interruptedSpeech = run.interruptedTurnTimer != null && run.interruptionHasSpeech
-    if (complete && unfinished && run.drawingUtterance !== utterance && (overlapping || interruptedSpeech)) {
+    if (complete && unfinished && run.localVisualUtterance !== utterance && (overlapping || interruptedSpeech)) {
       // Only the old model turn ended. Finish this sentence after a quiet gap,
       // resetting the timer on each new transcription chunk.
       turnOpen = false
@@ -1589,7 +1711,7 @@ function createInlineLiveEngine(deps) {
 
   function delegateEngineTurn(run) {
     if (run.connection?.rantLock) return false
-    if (asked || pendingRant || submittedUtterance === utterance || run.drawingUtterance === utterance) return false
+    if (asked || pendingRant || submittedUtterance === utterance || run.localVisualUtterance === utterance) return false
     const inFlight = run.submittingTranscript
     const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
     const heard = text.trim()
@@ -1647,8 +1769,8 @@ function createInlineLiveEngine(deps) {
     }
     if (run.connection?.rantLock && !pendingRant && heard) return false
     const eligible = (wordCount(heard) >= 3 || (engineFirst && isExplicitQuestion(heard))) && !isAcknowledgement(heard)
-    const drawing = run.drawingUtterance === utterance
-    const waiting = !interrupted && !asked && !drawing && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
+    const handledLocally = run.localVisualUtterance === utterance
+    const waiting = !interrupted && !asked && !handledLocally && !replyNudged && !pendingRant && submittedUtterance !== utterance &&
       eligible
     if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
       // The user asked something and got silence, or spoke over a result being read aloud.
@@ -1662,7 +1784,7 @@ function createInlineLiveEngine(deps) {
         return true
       }
     }
-    if (!wasReadback && !asked && !drawing && !promiseNudged && heard && detectUnfiredPromise(said)) {
+    if (!wasReadback && !asked && !handledLocally && !promiseNudged && heard && detectUnfiredPromise(said)) {
       promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
     }
     settleDirectTurn(run, wasReadback)
@@ -1813,7 +1935,9 @@ function createInlineLiveEngine(deps) {
         const proactivePref = run.proactivePref
         const effectiveProactive = proactiveFor(proactivePref, run.videoMode)
         const rantLock = run.rantLock
+        if (run.refreshControl) run.resumeHandle = ''
         const resume = run.resumeHandle
+        run.refreshControl = false
         let freshHistory
         if (!run.connection) publish({ phase: 'connecting' })
         const open = async resumeHandle => {
@@ -1848,6 +1972,8 @@ function createInlineLiveEngine(deps) {
             rantLock: effectiveRantLock,
             logAllTurns: result.log_all_turns !== false,
             screenOverlay: result.overlay_supported === true && result.screen_overlay !== false,
+            desktopControl: result.desktop_control === true && result.overlay_supported !== false,
+            accessibilityGranted: result.accessibility_granted ?? null,
             defaultVideoMode: INLINE_LIVE_VIDEO_MODES.includes(result.default_video_mode) ? result.default_video_mode : 'off',
             runtime: {
               staleTurnMs: ['medium', 'high'].includes(result.thinking_level) ? 20000 : STALE_TURN_MS,
@@ -1881,7 +2007,7 @@ function createInlineLiveEngine(deps) {
         if (live !== run || run.stopping || !properties) return
         const { model, runtime, logAllTurns, defaultVideoMode } = properties
         const previousRuntime = run.runtime
-        const hadOverlay = run.screenOverlay
+        const hadOverlay = run.screenOverlay || run.desktopControl
         const optionsChanged = voice !== run.voice || rantLock !== run.rantLock
         if (voice === run.voice) run.voice = properties.voice
         if (proactivePref === run.proactivePref) run.proactivePref = properties.proactivePref
@@ -1890,25 +2016,31 @@ function createInlineLiveEngine(deps) {
         run.runtime = runtime
         run.logAllTurns = run.allowLogging && logAllTurns
         run.screenOverlay = properties.screenOverlay && !run.overlayUnavailable
-        if (capture?.timer !== undefined && previousRuntime?.videoFps !== runtime.videoFps) scheduleVideoPoll(capture)
+        if (!run.refreshControl) {
+          if (run.desktopControl && !properties.desktopControl) run.controlRevision += 1
+          run.desktopControl = properties.desktopControl && !run.overlayUnavailable
+        }
         clearTimeoutImpl(run.rotation)
         run.rotation = setTimeoutImpl(() => { rotateWhenQuiet(run) }, 600000)
         publish({
           model, voice: run.voice, videoFps: runtime.videoFps, proactiveVideo: run.proactivePref,
           rantLock: run.rantLock ?? false,
           screenOverlay: run.screenOverlay,
+          desktopControl: Boolean(run.desktopControl), accessibilityGranted: properties.accessibilityGranted,
+          ...(!run.desktopControl && { controlPaused: false, pendingApproval: null }),
           phase: run.playing.size ? 'speaking' : run.thinking ? 'thinking' : 'listening',
         })
         if (!previousRuntime && live === run) void setVideoMode(run.videoMode ?? defaultVideoMode)
-        if (run.overlayReady && !run.stopping && hadOverlay !== run.screenOverlay) {
-          if (run.screenOverlay) startOverlay(run)
+        const usesOverlay = run.screenOverlay || run.desktopControl
+        if (run.overlayReady && !run.stopping && hadOverlay !== usesOverlay) {
+          if (usesOverlay) startOverlay(run)
           else stopOverlay(run)
         }
         const proactiveChanged = effectiveProactive !== proactiveFor(run.proactivePref, run.videoMode)
         if (proactiveChanged) run.resumeHandle = ''
         turnOpen = readback = turnInterrupted = false
         deliverNotices()
-        if (!optionsChanged && !proactiveChanged) break
+        if (!optionsChanged && !proactiveChanged && !run.refreshControl) break
       } while (live === run)
     }).catch(async () => {
       if (live !== run || run.stopping) return
@@ -1997,6 +2129,7 @@ function createInlineLiveEngine(deps) {
     capture = null
     captureGeneration += 1
     clearIntervalImpl(current.timer)
+    clearTimeoutImpl(current.burstTimer)
     if (current.video) {
       current.video.pause()
       current.video.srcObject = null
@@ -2094,12 +2227,34 @@ function createInlineLiveEngine(deps) {
       }
     } finally {
       current.inFlight = false
+      if (current.burstPending) {
+        current.burstPending = false
+        void pollVideo(current)
+      }
     }
+  }
+
+  function schedulePostActionFrame(run) {
+    const current = capture
+    if (current?.run !== run || current.mode !== 'screen' || run.stopping) return
+    clearTimeoutImpl(current.burstTimer)
+    current.burstPending = false
+    current.burstTimer = setTimeoutImpl(() => {
+      current.burstTimer = null
+      if (current.inFlight) current.burstPending = true
+      else void pollVideo(current)
+    }, POST_ACTION_FRAME_MS)
+  }
+
+  function captureFps(current) {
+    const fps = current.run.runtime.videoFps
+    return state.desktopControl && !state.controlPaused && current.mode === 'screen' ? Math.max(fps, 2) : fps
   }
 
   function scheduleVideoPoll(current) {
     clearIntervalImpl(current.timer)
-    current.timer = setIntervalImpl(() => { void pollVideo(current) }, Math.round(1000 / current.run.runtime.videoFps))
+    current.fps = captureFps(current)
+    current.timer = setIntervalImpl(() => { void pollVideo(current) }, Math.round(1000 / current.fps))
   }
 
   async function setVideoMode(mode, { screenSource } = {}) {
@@ -2203,6 +2358,20 @@ function createInlineLiveEngine(deps) {
     if (run && live === run) return connect(run)
   }
 
+  // The saved setting changes the tool declarations in the next Gemini session.
+  function refreshDesktopControl(enabled) {
+    const run = live
+    if (!run || run.stopping) return
+    if (!enabled && run.desktopControl) {
+      run.desktopControl = false
+      run.controlRevision += 1
+      publish({ desktopControl: false, controlPaused: false, pendingApproval: null })
+      if (!run.screenOverlay && run.overlayTimer != null) stopOverlay(run)
+    }
+    run.refreshControl = true
+    return rotateWhenQuiet(run)
+  }
+
   function setAudioPaused(paused) {
     paused = Boolean(paused)
     if (disposed || audioPaused === paused) return
@@ -2231,7 +2400,7 @@ function createInlineLiveEngine(deps) {
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
-      annotationRevision: 0,
+      annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false,
       recentCompletions: new Map(), recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
       voice: voice || undefined,
       proactivePref: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
@@ -2249,6 +2418,7 @@ function createInlineLiveEngine(deps) {
       shortGaps: 0, playbackInterruptions: 0, reconnects: 0, unconfirmedCorrection: '',
       userTranscript: '', modelTranscript: '',
       annotationCount: 0, screenOverlay: true,
+      desktopControl: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactivePref ?? true,
       videoMode: run.videoMode ?? 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
@@ -2300,6 +2470,8 @@ function createInlineLiveEngine(deps) {
 
   async function stopRun(run) {
     stopOverlay(run)
+    stopVideo()
+    publish({ desktopControl: false, controlPaused: false, pendingApproval: null })
     run.skipHistory?.()
     run.finishInputSettle?.()
     clearTimeoutImpl(deliverTimer)
@@ -2312,7 +2484,6 @@ function createInlineLiveEngine(deps) {
       pendingRant.resolve()
       pendingRant = null
     }
-    stopVideo()
     clearIntervalImpl(run.clock)
     clearTimeoutImpl(run.rotation)
     run.abortSetup?.()
@@ -2367,7 +2538,7 @@ function createInlineLiveEngine(deps) {
 
   return {
     start, stop, toggleMute: () => setMuted(!state.muted), setVoice, setAudioPaused, setVideoMode, sendRant,
-    getState, getStatus, dispose, clearAnnotations,
+    getState, getStatus, dispose, clearAnnotations, pauseControl, resumeControl, approvePendingAction, refreshDesktopControl,
     refreshScreenSources, setScreenSource, getWebcamStream,
     setProactiveVideo: enabled => setOption('proactiveVideo', enabled),
     setRantLock: enabled => setOption('rantLock', enabled),
@@ -2399,6 +2570,10 @@ const IDLE_STATE = {
   screenSource: null,
   annotationCount: 0,
   screenOverlay: true,
+  desktopControl: false,
+  controlPaused: false,
+  accessibilityGranted: null,
+  pendingApproval: null,
   screenSources: { displays: [], windows: [], loading: false, error: null },
   webcamReady: false
 }
@@ -2548,6 +2723,18 @@ const CSS = `
 .gli-pill:hover { color: var(--ui-text-primary, #f2f2f2); }
 .gli-pill[aria-pressed='true'] { background: color-mix(in srgb, var(--portal-raw-accent, #0000f2) 38%, transparent); color: var(--ui-text-primary, #f2f2f2); }
 .gli-pill[data-tone='rant'][aria-pressed='true'] { background: color-mix(in srgb, #fbbf24 24%, transparent); color: #fbbf24; }
+.gli-pill[data-tone='cyan'] { --gli-pill-tone: #22d3ee; }
+.gli-pill[data-tone='amber'] { --gli-pill-tone: #fbbf24; }
+.gli-pill[data-tone='emerald'] { --gli-pill-tone: #34d399; }
+.gli-pill[data-tone='rose'] { --gli-pill-tone: #fb7185; }
+.gli-pill[data-tone]:not([data-tone='rant']) { background: color-mix(in srgb, var(--gli-pill-tone) 14%, transparent); color: var(--gli-pill-tone); }
+.gli-pill[data-tone]:not([data-tone='rant']):hover { background: color-mix(in srgb, var(--gli-pill-tone) 24%, transparent); }
+.gli-approval { padding: 4px 6px; border-radius: 8px; background: color-mix(in srgb, #fbbf24 9%, transparent); }
+.gli-approval > span { flex: 1; overflow-wrap: anywhere; }
+.gli-permission { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.gli-permission > .gli-chip { flex: 0 0 auto; }
+.gli-permission > .gli-chip[data-needed] { color: #fbbf24; background: color-mix(in srgb, #fbbf24 16%, transparent); }
+.gli-permission-link { border: 0; padding: 0; background: transparent; color: #fbbf24; cursor: pointer; font: inherit; text-decoration: underline; }
 
 .gli-rant { border-radius: 8px; padding: 6px 8px; background: color-mix(in srgb, #fbbf24 9%, transparent); border: 1px solid color-mix(in srgb, #fbbf24 30%, transparent); }
 .gli-rant-count { color: #fbbf24; font-size: 0.6875rem; font-variant-numeric: tabular-nums; }
@@ -2788,6 +2975,7 @@ function getEngine(target = captureTarget()) {
     },
     overlayState: (body, pf) => postOverlay('/overlay/state', body, pf?.profile || callProfile),
     overlayAnnotate: (body, pf) => postOverlay('/overlay/annotate', body, pf?.profile || callProfile),
+    overlayAction: ({ profile: _modelProfile, ...body }, pf) => postOverlay('/overlay/action', body, pf?.profile || callProfile),
     overlayClear: () => postOverlay('/overlay/clear', {}),
     overlayStop: () => postOverlay('/overlay/stop', {}),
     getBotName: () => botName(callProfile, $profiles.get()),
@@ -3086,6 +3274,41 @@ function Pill({ label, onClick, pressed, tone }) {
     onClick,
     type: 'button',
     children: label
+  })
+}
+
+function AccessibilityStatus({ granted, quick, profile }) {
+  const needed = granted === false
+  const open = async () => {
+    try {
+      const result = await postScoped(pluginCtx, '/overlay/open-accessibility', {}, profile)
+      if (result?.ok === false) throw new Error(result.error || 'Could not open Accessibility Settings.')
+    } catch (error) {
+      fail(error)
+    }
+  }
+
+  if (quick) {
+    return jsxs('div', {
+      className: 'gli-permission',
+      children: [
+        jsx('span', { className: 'gli-warning', children: 'macOS Accessibility permission needed.' }),
+        jsx('button', { className: 'gli-permission-link', onClick: open, type: 'button', children: 'Open Accessibility Settings' })
+      ]
+    })
+  }
+
+  return jsxs('div', {
+    className: 'gli-permission',
+    children: [
+      jsx('span', { className: 'gli-label', children: 'macOS Accessibility' }),
+      needed || granted ? jsx('span', {
+        className: 'gli-chip',
+        'data-needed': needed ? '' : undefined,
+        children: needed ? 'Permission needed' : 'Granted'
+      }) : jsx('span', { className: 'gli-hint', children: 'Status unavailable' }),
+      needed ? jsx(Pill, { label: 'Open Accessibility Settings', onClick: open }) : null
+    ]
   })
 }
 
@@ -3542,9 +3765,11 @@ function LiveStrip() {
   const toggleExpanded = () => setExpanded(current => !current)
 
   const speaking = state.phase === 'speaking'
-  const fps = `${state.videoFps || 1}fps`
-  const fpsText = `${state.videoFps || 1} fps`
   const sharing = state.videoMode === 'screen'
+  const savedFps = state.videoFps || 1
+  const videoFps = sharing && state.desktopControl && !state.controlPaused ? Math.max(savedFps, 2) : savedFps
+  const fps = `${videoFps}fps`
+  const fpsText = `${videoFps} fps`
   const sourceLabel = sharing ? sourceName(state.screenSource) : ''
   const stream = state.webcamReady && state.videoMode === 'webcam' ? engine?.getWebcamStream() : null
   const feed = { frame: state.previewDataUrl, mirrored: state.videoMode === 'webcam', stream }
@@ -3557,6 +3782,12 @@ function LiveStrip() {
   const muteLabel = state.muted ? 'Unmute mic' : 'Mute mic'
   const userText = state.userTranscript?.trim() || ''
   const modelText = state.modelTranscript?.trim() || ''
+  const pending = state.pendingApproval
+  const decide = allow => whenLive(async live => {
+    if (live.getState().pendingApproval?.id !== pending.id) return
+    const result = await live.approvePendingAction(allow)
+    if (result?.ok === false && !result.needs_confirmation) throw new Error(result.error || 'Desktop action failed.')
+  })
 
   const strip = jsxs('div', {
     className: 'gli-strip',
@@ -3674,6 +3905,11 @@ function LiveStrip() {
             label: `Clear drawings (${state.annotationCount})`,
             onClick: () => whenLive(live => live.clearAnnotations())
           }) : null,
+          state.desktopControl ? jsx(Pill, {
+            label: state.controlPaused ? 'Paused · Resume' : 'Controlling · Pause',
+            tone: state.controlPaused ? 'amber' : 'cyan',
+            onClick: () => whenLive(live => state.controlPaused ? live.resumeControl() : live.pauseControl())
+          }) : null,
           jsx('button', {
             'aria-expanded': voicePickerOpen,
             className: 'gli-pill',
@@ -3686,6 +3922,16 @@ function LiveStrip() {
           jsx(Pill, { label: 'Rant Lock', onClick: toggleRantLock, pressed: state.rantLock, tone: 'rant' })
         ]
       }),
+      state.desktopControl && pending ? jsxs('div', {
+        className: 'gli-row gli-approval',
+        role: 'group',
+        'aria-label': 'Confirm desktop action',
+        children: [
+          jsx('span', { 'aria-live': 'polite', children: pending.summary }),
+          jsx(Pill, { label: 'Allow', onClick: () => decide(true), tone: 'emerald' }),
+          jsx(Pill, { label: 'Deny', onClick: () => decide(false), tone: 'rose' })
+        ]
+      }) : null,
       state.rantLock && state.rantBuffer ? jsx(RantPreview, { text: state.rantBuffer, words: state.rantWordCount }) : null,
       // Rant Lock shows the buffered words itself.
       !state.rantLock && (userText || modelText) ? jsx(LiveCaptions, { agentName, modelText, userText }) : null,
@@ -3770,6 +4016,7 @@ const SETTING_DEFAULTS = {
   instructions: '',
   proactive_video: true,
   screen_overlay: true,
+  desktop_control: false,
   default_video_mode: 'off',
   video_fps: 1,
   screen_max_width: 1280,
@@ -3790,6 +4037,7 @@ const SETTING_LABELS = {
   instructions: 'Voice instructions',
   proactive_video: 'Proactive video',
   screen_overlay: 'Screen notch & drawing',
+  desktop_control: 'Control Mac (Skydive)',
   default_video_mode: 'Default video on call start',
   video_fps: 'Video frame rate',
   screen_max_width: 'Screen resolution',
@@ -4467,6 +4715,13 @@ function SettingsPage() {
             label: 'Screen notch & drawing',
             onChange: value => set('screen_overlay', value)
           }, 'screen-overlay'),
+          jsx(Toggle, {
+            checked: form.desktop_control,
+            hint: 'Let Gemini click, type, scroll, and open apps on your shared macOS screen. Move the mouse to pause except during approval. Double-tap Esc to stop at any time.',
+            label: 'Control Mac (Skydive mode)',
+            onChange: value => set('desktop_control', value)
+          }, 'desktop-control'),
+          jsx(AccessibilityStatus, { granted: status?.accessibility_granted, profile }, 'accessibility'),
           jsx(Choice, {
             label: 'Default video on call start',
             onChange: value => set('default_video_mode', value),
@@ -4538,6 +4793,7 @@ function SettingsPage() {
 const QUICK_SWITCHES = [
   ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
   ['screen_overlay', 'Screen notch & drawing', 'Show the call pill and allow drawings on your shared screen'],
+  ['desktop_control', SETTING_LABELS.desktop_control, 'Let Gemini operate your shared macOS screen'],
   ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
   ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
 ]
@@ -4564,6 +4820,8 @@ const QUICK_TIMING = [
 // The composer's pre-call settings. Every control saves as it is clicked.
 function QuickSettingsMenu({ close, connection, profile }) {
   const agentName = botName(profile, useValue($profiles))
+  const liveState = useValue($state)
+  const callProfile = useValue($callProfile)
   const [status, setStatus] = useState(null)
   const [listed, setListed] = useState([])
   // Clicked values still being saved, shown over the confirmed ones.
@@ -4575,6 +4833,8 @@ function QuickSettingsMenu({ close, connection, profile }) {
   const latest = useRef({})
   const form = { ...savedSettings(status), ...pending }
   const ready = Boolean(status)
+  const onCall = liveState.active && callProfile === profile && callConnection === connection
+  const accessibility = (onCall ? liveState.accessibilityGranted : null) ?? status?.accessibility_granted
 
   // A rejected save can change the selected voice while its sample is playing.
   useEffect(() => player.stop, [form.voice])
@@ -4646,6 +4906,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
         if (call && engine === call && call.getState().active) {
           if (key === 'voice') void Promise.resolve(call.setVoice(value)).catch(fail)
           if (key === 'proactive_video') void Promise.resolve(call.setProactiveVideo(value)).catch(fail)
+          if (key === 'desktop_control') void Promise.resolve(call.refreshDesktopControl(value)).catch(fail)
         }
 
         if (started === generation.current) {
@@ -4730,7 +4991,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           })
         ]
       }),
-      ...QUICK_SWITCHES.map(([key, label, hint]) =>
+      ...QUICK_SWITCHES.flatMap(([key, label, hint]) => [
         jsxs(
           'label',
           {
@@ -4750,8 +5011,11 @@ function QuickSettingsMenu({ close, connection, profile }) {
             ]
           },
           key
-        )
-      ),
+        ),
+        ...(key === 'desktop_control' && form.desktop_control && accessibility === false
+          ? [jsx(AccessibilityStatus, { granted: false, quick: true, profile }, 'accessibility')]
+          : [])
+      ]),
       ...QUICK_SEGMENTS.map(([key, label, options]) =>
         jsxs(
           'div',
@@ -4809,7 +5073,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.1.6' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.0' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })
