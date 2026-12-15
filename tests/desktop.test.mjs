@@ -134,6 +134,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
       if (path.startsWith('/session')) return {
         token: 'fixture', settle_ms: 150, default_video_mode: screen ? 'screen' : 'off', overlay_supported: Boolean(overlay),
         desktop_control: saved?.desktop_control ?? false, accessibility_granted: accessibility,
+        pause_on_mouse_move: saved?.pause_on_mouse_move,
       }
       if (path.startsWith('/overlay/')) {
         overlayRequests.push({ path, method: opts.method, body: JSON.parse(JSON.stringify(opts.body)) })
@@ -198,7 +199,7 @@ async function mount(t, { draft = false, screen = false, claimed = true, steerRe
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.0/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.1/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
@@ -234,6 +235,8 @@ test('the quick Skydive switch saves per profile and opens macOS Accessibility S
   assert.equal(toggle.getAttribute('aria-checked'), 'true')
   assert.deepEqual(saves, [{ profile: 'assistant', desktop_control: true }])
   assert.match(document.querySelector('.gli-permission').textContent, /macOS Accessibility permission needed/)
+  assert.match(document.querySelector('.gli-permission').textContent,
+    /Turn on osascript and Hermes in System Settings → Privacy & Security → Accessibility\./)
   document.querySelector('.gli-permission-link').click()
   await until(() => overlayRequests.length === 1)
   assert.deepEqual(overlayRequests[0], { path: '/overlay/open-accessibility?profile=assistant', method: 'POST', body: {} })
@@ -277,13 +280,30 @@ test('the Vision & Screen Capture card shows Accessibility status and saves Skyd
   const { document, saves } = await mount(t, { fullSettings: true, settings: {}, accessibility: true })
   const toggle = document.querySelector('[role="switch"][aria-label="Control Mac (Skydive mode)"]')
   const card = toggle.closest('section')
-  assert.match(card.textContent, /Move the mouse to pause except during approval\. Double-tap Esc to stop at any time\./)
   assert.equal(card.querySelector('.gli-permission .gli-chip').textContent, 'Granted')
   toggle.click()
   await until(() => document.querySelector('.gli-savebar button:enabled'))
   document.querySelector('.gli-savebar button').click()
   await until(() => saves.length === 1 && document.querySelector('.gli-savebar button:disabled'))
   assert.deepEqual(saves, [{ profile: 'assistant', desktop_control: true }])
+})
+
+test('full settings defaults to Tandem mode and saves the mouse pause switch per profile', async t => {
+  const { document, saves } = await mount(t, { fullSettings: true, settings: {}, accessibility: false })
+  const skydive = document.querySelector('[role="switch"][aria-label="Control Mac (Skydive mode)"]')
+  const toggle = document.querySelector('[role="switch"][aria-label="Pause on mouse move"]')
+  assert.equal(toggle.closest('.gli-field').previousElementSibling, skydive.closest('.gli-field'))
+  assert.equal(toggle.getAttribute('aria-checked'), 'false')
+  assert.match(toggle.closest('.gli-field').textContent,
+    /Off \(Tandem mode\): keep using your mouse while Gemini operates the shared screen\. Double-tap Esc always stops control\./)
+  assert.match(document.querySelector('.gli-permission').textContent,
+    /Turn on osascript and Hermes in System Settings → Privacy & Security → Accessibility\./)
+  toggle.click()
+  await until(() => document.querySelector('.gli-savebar button:enabled'))
+  document.querySelector('.gli-savebar button').click()
+  await until(() => saves.length === 1 && document.querySelector('.gli-savebar button:disabled'))
+  assert.deepEqual(saves, [{ profile: 'assistant', pause_on_mouse_move: true }])
+  assert.equal(toggle.getAttribute('aria-checked'), 'true')
 })
 
 test('the live strip shows the pending action and wires Allow and Deny to desktop control', async t => {
@@ -321,7 +341,7 @@ test('the call shows and clears a drawing count through the scoped overlay route
   assert.deepEqual(requests.find(request => request.path === '/overlay/state?profile=assistant'), {
     path: '/overlay/state?profile=assistant', method: 'POST', body: {
       active: true, bot_name: h.name, phase: 'listening', muted: false, source: 'display:1', sharing: true, show_notch: true,
-      control_enabled: false, control_paused: false, pending_approval: null,
+      control_enabled: false, pause_on_mouse_move: false, control_paused: false, pending_approval: null,
     },
   })
   const items = [{ kind: 'arrow', to: [300, 400] }, { kind: 'box', box: [280, 380, 320, 420] }]

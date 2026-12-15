@@ -1768,7 +1768,8 @@ def test_overlay_lifecycle(monkeypatch):
     assert helper.kwargs == {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
                              "stderr": subprocess.DEVNULL, "text": True, "bufsize": 1}
     assert helper.sent[0] == {"cmd": "state", "active": True, "bot_name": "Test Bot", "phase": "listening",
-                              "source": "display:1", "muted": False, "sharing": True, "show_notch": True}
+                              "source": "display:1", "muted": False, "sharing": True, "show_notch": True,
+                              "pause_on_mouse_move": False}
 
     drawn = manager.annotate([{"kind": "circle", "box": [1, 2, 3, 4]}], source="window:5")
     assert drawn == {"ok": True, "supported": True, "running": True, "count": 1, "drawn": 1}
@@ -2065,6 +2066,98 @@ def test_desktop_control_is_off_by_default_and_saves(config, monkeypatch):
     assert core.load_settings()["desktop_control"] is True
 
 
+def test_pause_on_mouse_move_is_off_by_default_and_saves(config, monkeypatch):
+    assert core.DEFAULT_SETTINGS["pause_on_mouse_move"] is False
+    assert core.load_settings()["pause_on_mouse_move"] is False
+    assert core.status()["settings"]["pause_on_mouse_move"] is False
+    monkeypatch.setattr(core, "_write_setting", lambda key, value: _settings_in(config, **{key: value}))
+    result = core.save_settings({"pause_on_mouse_move": "on"})
+    assert result["ok"] and result["settings"]["pause_on_mouse_move"] is True
+    assert core.load_settings()["pause_on_mouse_move"] is True
+    assert core.settings_view()["settings"]["pause_on_mouse_move"] is True
+    result = core.save_settings({"pause_on_mouse_move": False})
+    assert result["ok"] and core.load_settings()["pause_on_mouse_move"] is False
+    monkeypatch.setattr(core, "_write_setting", lambda *a: pytest.fail("must not write"))
+    assert not core.save_settings({"pause_on_mouse_move": "maybe"})["ok"]
+
+
+@pytest.mark.parametrize("given,expected", [
+    ({}, False), ({"pause_on_mouse_move": True}, True), ({"pause_on_mouse_move": "true"}, True),
+    ({"pause_on_mouse_move": False}, False), ({"pause_on_mouse_move": "false"}, False),
+    ({"pause_on_mouse_move": "junk"}, False),
+])
+def test_update_state_always_forwards_pause_on_mouse_move(monkeypatch, given, expected):
+    spawned = _fake_helper(monkeypatch)
+    assert core._overlay.update_state({"active": True, "control_enabled": True, **given})["ok"]
+    sent = spawned[0].sent[-1]
+    assert sent["cmd"] == "state" and sent["pause_on_mouse_move"] is expected
+
+
+@pytest.mark.parametrize("saved,asked,expected", [
+    (False, None, False), (False, True, True), (True, None, True), (True, False, True),
+])
+def test_overlay_state_applies_the_saved_pause_setting(config, monkeypatch, saved, asked, expected):
+    spawned = _control_helper(monkeypatch)
+    _settings_in(config, desktop_control=True, pause_on_mouse_move=saved)
+    body = {"active": True} if asked is None else {"active": True, "pause_on_mouse_move": asked}
+    assert core.overlay_state(body)["ok"]
+    assert spawned[0].sent[-1]["pause_on_mouse_move"] is expected
+
+
+@pytest.mark.parametrize("saved", [False, True])
+def test_a_helper_started_by_an_action_gets_the_saved_pause_setting(config, monkeypatch, saved):
+    _settings_in(config, desktop_control=True, pause_on_mouse_move=saved)
+    spawned = _control_helper(monkeypatch)
+    assert core.overlay_action(dict(CLICK))["ok"] is True
+    assert spawned[0].sent[0] == {"cmd": "state", "active": True, "show_notch": True, "control_enabled": True,
+                                  "pause_on_mouse_move": saved}
+
+
+LIVE_CALL_QUESTIONS = ("'Can you see my screen?'", "'Can you hear me?'", "'Are you paused?'",
+                       "'What is on my screen right now?'")
+
+
+@pytest.mark.parametrize("mode", ["engine_first", "balanced"])
+def test_questions_about_the_live_call_are_answered_directly(config, monkeypatch, mode):
+    monkeypatch.setattr(core.sys, "platform", "darwin")
+    _settings_in(config, delegation_mode=mode, desktop_control=True)
+    text = _text(core.build_setup())
+    rule = ("Questions about this live voice/video call itself ('Can you see my screen?', 'Can you hear me?', "
+            "'Are you paused?', 'What is on my screen right now?') are ALWAYS answered directly by you. "
+            "NEVER delegate them to ask_hermes, because Hermes in chat cannot see your live video feed or "
+            "overlay state.")
+    assert rule in text and rule in core._POLICY
+    assert "'Can you see my screen?'" in core._DELEGATION[mode]
+    assert all(q in core._DELEGATION["engine_first"] for q in LIVE_CALL_QUESTIONS)
+    for policy in (core._OVERLAY_POLICY, core._CONTROL_POLICY):
+        assert "'Can you see my screen?'" in policy and "NEVER" in policy and "ask_hermes" in policy
+        assert policy in text
+    # Engine first still delegates work: the exception names the call, not the user's work.
+    assert "however small" in text if mode == "engine_first" else "Answer directly, without delegating" in text
+
+
+def test_control_policy_describes_tandem_mode():
+    policy = core._CONTROL_POLICY
+    assert "Tandem mode is the default" in policy
+    assert "keep using their own mouse and keyboard" in policy
+    assert "Double-tap Esc or the Pause button on the pill stops your control at any time" in policy
+    assert "(user moved mouse)" not in policy
+
+
+def test_accessibility_hint_names_osascript_and_hermes(config, monkeypatch):
+    assert core._NO_ACCESSIBILITY == (
+        "macOS Accessibility permission is needed: System Settings → Privacy & Security → Accessibility, "
+        "turn on both osascript (used by the Hermes gateway) and Hermes.")
+    _settings_in(config, desktop_control=True)
+    _control_helper(monkeypatch, access=False)
+    assert core.overlay_action(dict(CLICK))["error"] == core._NO_ACCESSIBILITY
+
+
+def test_version_is_0_2_1():
+    assert "\nversion: 0.2.1\n" in (ROOT / "plugin.yaml").read_text()
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.1"
+
+
 @pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
 def test_accessibility_reaches_status_and_session(monkeypatch, platform, granted):
     monkeypatch.setattr(core.sys, "platform", platform)
@@ -2226,7 +2319,8 @@ def test_action_is_sent_and_its_real_result_returned(config, monkeypatch):
                       "action_id": sent[0]["action_id"]}
     assert sent == [{"cmd": "action", "action_id": sent[0]["action_id"], "kind": "click", "x": 10, "y": 20,
                      "confirm": False, "source": "window:5"}]
-    assert spawned[0].sent[0] == {"cmd": "state", "active": True, "show_notch": True, "control_enabled": True}
+    assert spawned[0].sent[0] == {"cmd": "state", "active": True, "show_notch": True, "control_enabled": True,
+                                  "pause_on_mouse_move": False}
     assert not core._overlay._waiters
 
 

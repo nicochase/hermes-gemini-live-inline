@@ -3,7 +3,8 @@
 // Build: swiftc -O -framework AppKit -framework CoreGraphics -framework QuartzCore -framework ApplicationServices scripts/screen_overlay.swift -o bin/screen-overlay
 //
 // Commands:  {"cmd":"state","bot_name":"Agent","phase":"listening","muted":false,"source":"display:1","sharing":true,"show_notch":true,
-//             "control_enabled":false,"control_paused":false,"pending_approval":{"id":"a1","summary":"Send email"}|null}
+//             "control_enabled":false,"control_paused":false,"pause_on_mouse_move":false,
+//             "pending_approval":{"id":"a1","summary":"Send email"}|null}
 //            {"cmd":"annotate","source":"display:1","replace":true,"items":[{"kind":"circle","box":[ymin,xmin,ymax,xmax],"label":"Click here","color":"cyan","ttl_sec":0}]}
 //            {"cmd":"action","action_id":"act-1","kind":"click|double_click|right_click|move|drag|scroll|type_text|hotkey|open_app",
 //             "y":500,"x":500,"to_y":600,"to_x":700,"dx":0,"dy":-400,"text":"hello","keys":["cmd","l"],"app":"Safari",
@@ -19,8 +20,10 @@
 // The process exits on stdin EOF, on quit, and after 45 seconds without any command.
 //
 // Skydive safety: desktop control runs only while control_enabled is true and control_paused is false.
-// Human pointer input pauses control except while answering an approval. Double Escape remains an
-// emergency stop during approvals. A pause raised here holds until the parent confirms it with
+// Double Escape is always an emergency stop while control is enabled, including during approvals.
+// Human pointer input pauses control only when pause_on_mouse_move is true (and not while answering
+// an approval). With it false (tandem mode, the default) the human pointer monitor is not installed,
+// and a click or scroll returns the user's pointer to where it was when it sat outside the target. A pause raised here holds until the parent confirms it with
 // control_paused true or the user presses Resume, so a stale state heartbeat can never resume control.
 import AppKit
 import ApplicationServices
@@ -42,6 +45,7 @@ let SYNTHETIC_TAG: Int64 = 0x4845524D
 let syntheticGrace: TimeInterval = 0.28
 let humanMoveThreshold: CGFloat = 16
 let escapeDoubleTap: TimeInterval = 0.45
+let tandemRestoreDelay: TimeInterval = 0.035
 let cursorIdleFade: TimeInterval = 4
 let cursorFadeDuration: TimeInterval = 0.4
 let rippleDuration: TimeInterval = 0.4
@@ -997,6 +1001,7 @@ final class Overlay {
     var controlPaused = false
     var pauseLatched = false  // a pause raised here, held until the parent confirms it or the user resumes
     var pauseReason: PauseReason?
+    var pauseOnMouseMove = false  // false is tandem mode: the human pointer never pauses control
     var pendingApproval: PendingApproval? {
         didSet {
             // Both an inline decision (state update) and a pill decision end the old pointer gesture.
@@ -1007,13 +1012,15 @@ final class Overlay {
     var ignoreHumanMouseUntil = Date.distantPast
     var lastSyntheticPoint: CGPoint?
     var lastEscape: TimeInterval = 0
-    var monitors: [Any] = []
+    var keyMonitors: [Any] = []
+    var mouseMonitors: [Any] = []
     var actionQueue: [[String: Any]] = []
     var actionRunning = false
     var targetCGRect: CGRect?
     lazy var eventSource: CGEventSource? = {
         let src = CGEventSource(stateID: .hidSystemState)
         src?.userData = SYNTHETIC_TAG
+        src?.localEventsSuppressionInterval = 0.0
         return src
     }()
 
@@ -1161,6 +1168,12 @@ final class Overlay {
     /// control_paused true or the user pressed Resume.
     private func applyControlState(_ obj: [String: Any]) {
         let enabled = (obj["control_enabled"] as? Bool) ?? false
+        let pauseOnMove = (obj["pause_on_mouse_move"] as? Bool) ?? false
+        if pauseOnMove != pauseOnMouseMove {
+            pauseOnMouseMove = pauseOnMove
+            // Moves count again only after the agent next places the pointer.
+            lastSyntheticPoint = nil
+        }
         if let paused = obj["control_paused"] as? Bool {
             if paused {
                 controlPaused = true
@@ -1256,30 +1269,40 @@ final class Overlay {
 
     // MARK: Override monitors (installed only while control is enabled)
 
+    /// The double Escape monitors stay installed for as long as control is enabled. The human pointer
+    /// monitor exists only when pause_on_mouse_move is on, so tandem mode never sees the user's mouse.
     private func updateMonitors() {
-        if controlEnabled && monitors.isEmpty {
-            installMonitors()
-        } else if !controlEnabled && !monitors.isEmpty {
-            removeMonitors()
+        if controlEnabled && keyMonitors.isEmpty {
+            installKeyMonitors()
+        } else if !controlEnabled && !keyMonitors.isEmpty {
+            keyMonitors.forEach(NSEvent.removeMonitor)
+            keyMonitors.removeAll()
+        }
+        let wantMouse = controlEnabled && pauseOnMouseMove
+        if wantMouse && mouseMonitors.isEmpty {
+            if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown], handler: { [weak self] event in
+                MainActor.assumeIsolated { self?.humanMouse(event) }
+            }) { mouseMonitors.append(m) }
+        } else if !wantMouse && !mouseMonitors.isEmpty {
+            mouseMonitors.forEach(NSEvent.removeMonitor)
+            mouseMonitors.removeAll()
         }
     }
 
-    private func installMonitors() {
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown, .rightMouseDown], handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.humanMouse(event) }
-        }) { monitors.append(m) }
+    private func installKeyMonitors() {
         if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             MainActor.assumeIsolated { self?.keyDown(event) }
-        }) { monitors.append(m) }
+        }) { keyMonitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             MainActor.assumeIsolated { self?.keyDown(event) }
             return event
-        }) { monitors.append(m) }
+        }) { keyMonitors.append(m) }
     }
 
     func removeMonitors() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors.removeAll()
+        (keyMonitors + mouseMonitors).forEach(NSEvent.removeMonitor)
+        keyMonitors.removeAll()
+        mouseMonitors.removeAll()
     }
 
     private func isSynthetic(_ event: NSEvent) -> Bool {
@@ -1287,7 +1310,7 @@ final class Overlay {
     }
 
     private func humanMouse(_ event: NSEvent) {
-        guard controlEnabled, !controlPaused, pendingApproval == nil,
+        guard controlEnabled, pauseOnMouseMove, !controlPaused, pendingApproval == nil,
               !isSynthetic(event), Date() > ignoreHumanMouseUntil else { return }
         if event.type == .mouseMoved {
             // Moves count only after the agent has placed the pointer somewhere it can be taken from.
@@ -1358,7 +1381,7 @@ final class Overlay {
             let cgKinds: Set<String> = ["click", "double_click", "right_click", "move", "drag", "scroll", "type_text", "hotkey"]
             guard cgKinds.contains(kind) || kind == "open_app" else { throw ActionError.bad("Unknown action kind.") }
             if cgKinds.contains(kind) && !AXIsProcessTrusted() {
-                throw ActionError(code: "no_accessibility", message: "macOS Accessibility permission is required.")
+                throw ActionError(code: "no_accessibility", message: "macOS Accessibility permission is required for osascript and Hermes.")
             }
             if let src = obj["source"] as? String, src != source { setSource(src) } else { refreshTarget() }
             try await perform(kind, obj)
@@ -1439,6 +1462,31 @@ final class Overlay {
         return event
     }
 
+    /// Tandem mode: the user's pointer position when it sits outside the target, so a click or scroll
+    /// there can hand it back. Nil when pausing on mouse move, or when the pointer is already inside.
+    private func tandemHome() -> CGPoint? {
+        guard !pauseOnMouseMove, let rect = targetCGRect,
+              let user = CGEvent(source: nil)?.location, !rect.contains(user) else { return nil }
+        return user
+    }
+
+    /// Runs a pointer action, then warps the pointer back to the user's saved position, even on failure.
+    private func returningPointer(to home: CGPoint?, _ body: () async throws -> Void) async throws {
+        do {
+            try await body()
+        } catch {
+            await restorePointer(home)
+            throw error
+        }
+        await restorePointer(home)
+    }
+
+    private func restorePointer(_ home: CGPoint?) async {
+        guard let home else { return }
+        await sleepRaw(tandemRestoreDelay)
+        try? post(mouse(.mouseMoved, home, .left))  // tagged, and no lastSyntheticPoint update
+    }
+
     private func perform(_ kind: String, _ obj: [String: Any]) async throws {
         let label = cursorLabel(obj)
         switch kind {
@@ -1450,27 +1498,31 @@ final class Overlay {
         case "click", "double_click":
             let p = try requiredPoint(obj)
             try await glide(to: p, label: label)
-            try post(mouse(.mouseMoved, p, .left), at: p)
-            ripple(at: p, color: 0x38bdf8)
-            try post(mouse(.leftMouseDown, p, .left, clicks: 1), at: p)
-            await sleepRaw(0.025)
-            try post(mouse(.leftMouseUp, p, .left, clicks: 1), at: p)
-            if kind == "double_click" {
-                await sleepRaw(0.045)
+            try await returningPointer(to: tandemHome()) {
+                try post(mouse(.mouseMoved, p, .left), at: p)
                 ripple(at: p, color: 0x38bdf8)
-                try post(mouse(.leftMouseDown, p, .left, clicks: 2), at: p)
+                try post(mouse(.leftMouseDown, p, .left, clicks: 1), at: p)
                 await sleepRaw(0.025)
-                try post(mouse(.leftMouseUp, p, .left, clicks: 2), at: p)
+                try post(mouse(.leftMouseUp, p, .left, clicks: 1), at: p)
+                if kind == "double_click" {
+                    await sleepRaw(0.045)
+                    ripple(at: p, color: 0x38bdf8)
+                    try post(mouse(.leftMouseDown, p, .left, clicks: 2), at: p)
+                    await sleepRaw(0.025)
+                    try post(mouse(.leftMouseUp, p, .left, clicks: 2), at: p)
+                }
             }
 
         case "right_click":
             let p = try requiredPoint(obj)
             try await glide(to: p, label: label)
-            try post(mouse(.mouseMoved, p, .right), at: p)
-            ripple(at: p, color: 0xfb7185)
-            try post(mouse(.rightMouseDown, p, .right), at: p)
-            await sleepRaw(0.025)
-            try post(mouse(.rightMouseUp, p, .right), at: p)
+            try await returningPointer(to: tandemHome()) {
+                try post(mouse(.mouseMoved, p, .right), at: p)
+                ripple(at: p, color: 0xfb7185)
+                try post(mouse(.rightMouseDown, p, .right), at: p)
+                await sleepRaw(0.025)
+                try post(mouse(.rightMouseUp, p, .right), at: p)
+            }
 
         case "drag":
             let a = try requiredPoint(obj)
@@ -1500,12 +1552,16 @@ final class Overlay {
             guard dx != 0 || dy != 0 else { throw ActionError.bad("Scroll needs dx or dy.") }
             if let p = try targetPoint(obj, y: "y", x: "x") {
                 try await glide(to: p, label: label)
-                try post(mouse(.mouseMoved, p, .left), at: p)
+                try await returningPointer(to: tandemHome()) {
+                    try post(mouse(.mouseMoved, p, .left), at: p)
+                    try post(CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2,
+                                     wheel1: dy, wheel2: dx, wheel3: 0))
+                }
             } else {
                 canvasView.touchCursor()
+                try post(CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2,
+                                 wheel1: dy, wheel2: dx, wheel3: 0))
             }
-            try post(CGEvent(scrollWheelEvent2Source: eventSource, units: .pixel, wheelCount: 2,
-                             wheel1: dy, wheel2: dx, wheel3: 0))
 
         case "type_text":
             guard let text = obj["text"] as? String, !text.isEmpty else { throw ActionError.bad("type_text needs text.") }

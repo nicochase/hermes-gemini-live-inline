@@ -4,7 +4,7 @@ const INLINE_LOCAL_TOOLS = new Set(['annotate_screen', 'clear_annotations', 'des
 const OVERLAY_HEARTBEAT_MS = 1500
 const POST_ACTION_FRAME_MS = 180
 const OVERLAY_STATE_KEYS = ['phase', 'muted', 'videoMode', 'screenSource', 'activeDelegation',
-  'desktopControl', 'controlPaused', 'pendingApproval']
+  'desktopControl', 'pauseOnMouseMove', 'controlPaused', 'pendingApproval']
 const CONTROL_DISABLED_ERROR = 'Desktop control (Skydive mode) is off.'
 const CONTROL_PAUSED_ERROR = 'Control is paused because the user took control. Wait for the user to resume.'
 const INLINE_LIVE_PLAYBACK_RATE = 24000
@@ -71,6 +71,11 @@ function detectUnfiredPromise(text) {
 
 function wordCount(text) {
   return text.match(/\S+/g)?.length ?? 0
+}
+
+function isLiveCallMetaQuestion(text) {
+  const question = text.replace(/[.!?]+\s*$/, '').trim().replace(/\s+/g, ' ')
+  return /^(?:(?:can|do) you (?:see (?:my screen|this)|hear me)|what(?:['’]s| is) on my screen|are you (?:listening|still there|paused)|why are you paused|did you pause)(?: (?:right )?now)?$/i.test(question)
 }
 
 // Keep completion identity separate from the much smaller spoken excerpt.
@@ -165,7 +170,7 @@ function createInlineLiveEngine(deps) {
     active: false, phase: 'idle', muted: false, videoMode: 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
     screenSource: null, screenSources: { displays: [], windows: [], loading: false, error: null },
     annotationCount: 0, screenOverlay: true,
-    desktopControl: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
+    desktopControl: false, pauseOnMouseMove: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
     webcamReady: false,
     proactiveVideo: true, rantLock: false, rantBuffer: '', rantWordCount: 0,
     userTranscript: '', modelTranscript: '',
@@ -268,6 +273,7 @@ function createInlineLiveEngine(deps) {
         sharing: state.videoMode === 'screen',
         show_notch: Boolean(run.screenOverlay || run.desktopControl),
         control_enabled: Boolean(run.desktopControl),
+        pause_on_mouse_move: Boolean(run.pauseOnMouseMove),
         control_paused: state.controlPaused,
         pending_approval: pending ? { id: pending.id, summary: pending.summary } : null,
       }, run.profileFields)
@@ -1515,7 +1521,8 @@ function createInlineLiveEngine(deps) {
     const sessionId = callSession(run)
     if (wasReadback || matchesReadback(run, contentWords(assistantText))) assistantText = ''
     if (!run.logAllTurns || (!userText && (!assistantText.replace(ACKNOWLEDGEMENT_PREFIX, '') ||
-      /^(?:uh|um|hmm|mm-hmm)[.!\s]*$/i.test(assistantText)))) return
+      /^(?:uh|um|hmm|mm-hmm)[.!\s]*$/i.test(assistantText) ||
+      (assistantText.length <= 100 && /^(?:(?:got it|okay|ok|sure|alright|all right)[,.\s]+)?(?:checking|looking|going to|picking|opening|clicking|working|adjusting|switching|updating|sending|pulling|running|searching|grabbing|fetching|on it|one sec|one moment|just a sec|hang on|hold on|let me|i(?:'ll| am|'m) (?:check|look|go|open|click|work|adjust|pull|run|search|grab|fetch|pick))\b/i.test(assistantText))))) return
     if (assistantText && run.delegationMode === 'engine_first') assistantText = `[Voice note, not verified by Hermes]: ${assistantText}`
     while (run.deferredLogs.length && nowImpl() - run.deferredLogs[0].at >= DEFERRED_LOG_MAX_AGE_MS && !run.logging) {
       run.deferredLogs.shift()
@@ -1685,6 +1692,7 @@ function createInlineLiveEngine(deps) {
     const inFlight = run.submittingTranscript
     const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
     const heard = text.trim()
+    if (isLiveCallMetaQuestion(heard)) return false
     const words = wordCount(heard)
     const continuation = run.continuationTurn === utterance && heard && !wantsAnswer(heard) && !isAcknowledgement(heard)
     const steer = (continuation || (words <= MAX_STEERING_WORDS && STEERING_PREFIX.test(heard))) &&
@@ -1754,7 +1762,8 @@ function createInlineLiveEngine(deps) {
         return true
       }
     }
-    if (!wasReadback && !asked && !handledLocally && !promiseNudged && heard && detectUnfiredPromise(said)) {
+    if (!wasReadback && !asked && !handledLocally && !promiseNudged && heard &&
+      !(engineFirst && isLiveCallMetaQuestion(heard)) && detectUnfiredPromise(said)) {
       promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
     }
     settleDirectTurn(run, wasReadback)
@@ -1943,6 +1952,7 @@ function createInlineLiveEngine(deps) {
             logAllTurns: result.log_all_turns !== false,
             screenOverlay: result.overlay_supported === true && result.screen_overlay !== false,
             desktopControl: result.desktop_control === true && result.overlay_supported !== false,
+            pauseOnMouseMove: result.pause_on_mouse_move === true,
             accessibilityGranted: result.accessibility_granted ?? null,
             defaultVideoMode: INLINE_LIVE_VIDEO_MODES.includes(result.default_video_mode) ? result.default_video_mode : 'off',
             runtime: {
@@ -1986,6 +1996,7 @@ function createInlineLiveEngine(deps) {
         run.runtime = runtime
         run.logAllTurns = run.allowLogging && logAllTurns
         run.screenOverlay = properties.screenOverlay && !run.overlayUnavailable
+        run.pauseOnMouseMove = properties.pauseOnMouseMove
         if (!run.refreshControl) {
           if (run.desktopControl && !properties.desktopControl) run.controlRevision += 1
           run.desktopControl = properties.desktopControl && !run.overlayUnavailable
@@ -1997,6 +2008,7 @@ function createInlineLiveEngine(deps) {
           rantLock: run.rantLock ?? false,
           screenOverlay: run.screenOverlay,
           desktopControl: Boolean(run.desktopControl), accessibilityGranted: properties.accessibilityGranted,
+          pauseOnMouseMove: run.pauseOnMouseMove,
           ...(!run.desktopControl && { controlPaused: false, pendingApproval: null }),
           phase: run.playing.size ? 'speaking' : run.thinking ? 'thinking' : 'listening',
         })
@@ -2370,7 +2382,7 @@ function createInlineLiveEngine(deps) {
       lastInputAt: 0, profileFields: profileFields(), allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
-      annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false,
+      annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false, pauseOnMouseMove: false,
       recentCompletions: new Map(), recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
       voice: voice || undefined,
       proactivePref: opts.proactiveVideo === undefined ? undefined : Boolean(opts.proactiveVideo),
@@ -2388,7 +2400,7 @@ function createInlineLiveEngine(deps) {
       shortGaps: 0, playbackInterruptions: 0, reconnects: 0, unconfirmedCorrection: '',
       userTranscript: '', modelTranscript: '',
       annotationCount: 0, screenOverlay: true,
-      desktopControl: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
+      desktopControl: false, pauseOnMouseMove: false, controlPaused: false, accessibilityGranted: null, pendingApproval: null,
       ...(voice ? { voice } : {}),
       rantLock: run.rantLock ?? false, proactiveVideo: run.proactivePref ?? true,
       videoMode: run.videoMode ?? 'off', videoFps: INLINE_LIVE_DEFAULT_VIDEO_FPS,
@@ -2441,7 +2453,7 @@ function createInlineLiveEngine(deps) {
   async function stopRun(run) {
     stopOverlay(run)
     stopVideo()
-    publish({ desktopControl: false, controlPaused: false, pendingApproval: null })
+    publish({ desktopControl: false, pauseOnMouseMove: false, controlPaused: false, pendingApproval: null })
     run.skipHistory?.()
     run.finishInputSettle?.()
     clearTimeoutImpl(deliverTimer)

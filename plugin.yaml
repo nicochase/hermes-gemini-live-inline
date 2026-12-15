@@ -1,5 +1,5 @@
 name: gemini-live-inline
-version: 0.2.0
+version: 0.2.1
 manifest_version: 2
 api_version: 1
 description: "Inline Gemini Live voice and vision for Hermes: talk in the open chat, share screen or camera, delegate work to your agent. Bring your own Gemini API key."
@@ -45,6 +45,11 @@ config_schema:
     default: false
     label: "Desktop control (Skydive mode)"
     description: "Skydive mode: allow Gemini to click, type, scroll, and open apps on your shared macOS screen. Requires macOS Accessibility permission."
+  pause_on_mouse_move:
+    type: bool
+    default: false
+    label: "Pause control when I move the mouse"
+    description: "Pause Skydive desktop control automatically when you move or click your mouse. Turn off for tandem multi-monitor use; double-tap Esc always stops control."
   thinking_level:
     type: str
     default: minimal

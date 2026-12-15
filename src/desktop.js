@@ -761,6 +761,7 @@ function Pill({ label, onClick, pressed, tone }) {
 
 function AccessibilityStatus({ granted, quick, profile }) {
   const needed = granted === false
+  const hint = 'Turn on osascript and Hermes in System Settings → Privacy & Security → Accessibility.'
   const open = async () => {
     try {
       const result = await postScoped(pluginCtx, '/overlay/open-accessibility', {}, profile)
@@ -775,6 +776,7 @@ function AccessibilityStatus({ granted, quick, profile }) {
       className: 'gli-permission',
       children: [
         jsx('span', { className: 'gli-warning', children: 'macOS Accessibility permission needed.' }),
+        jsx('span', { className: 'gli-hint', children: hint }),
         jsx('button', { className: 'gli-permission-link', onClick: open, type: 'button', children: 'Open Accessibility Settings' })
       ]
     })
@@ -789,6 +791,7 @@ function AccessibilityStatus({ granted, quick, profile }) {
         'data-needed': needed ? '' : undefined,
         children: needed ? 'Permission needed' : 'Granted'
       }) : jsx('span', { className: 'gli-hint', children: 'Status unavailable' }),
+      needed ? jsx('span', { className: 'gli-hint', children: hint }) : null,
       needed ? jsx(Pill, { label: 'Open Accessibility Settings', onClick: open }) : null
     ]
   })
@@ -1499,6 +1502,7 @@ const SETTING_DEFAULTS = {
   proactive_video: true,
   screen_overlay: true,
   desktop_control: false,
+  pause_on_mouse_move: false,
   default_video_mode: 'off',
   video_fps: 1,
   screen_max_width: 1280,
@@ -1520,6 +1524,7 @@ const SETTING_LABELS = {
   proactive_video: 'Proactive video',
   screen_overlay: 'Screen notch & drawing',
   desktop_control: 'Control Mac (Skydive)',
+  pause_on_mouse_move: 'Pause on mouse move',
   default_video_mode: 'Default video on call start',
   video_fps: 'Video frame rate',
   screen_max_width: 'Screen resolution',
@@ -2199,10 +2204,16 @@ function SettingsPage() {
           }, 'screen-overlay'),
           jsx(Toggle, {
             checked: form.desktop_control,
-            hint: 'Let Gemini click, type, scroll, and open apps on your shared macOS screen. Move the mouse to pause except during approval. Double-tap Esc to stop at any time.',
+            hint: 'Let Gemini click, type, scroll, and open apps on your shared macOS screen.',
             label: 'Control Mac (Skydive mode)',
             onChange: value => set('desktop_control', value)
           }, 'desktop-control'),
+          jsx(Toggle, {
+            checked: form.pause_on_mouse_move,
+            hint: 'Off (Tandem mode): keep using your mouse while Gemini operates the shared screen. Double-tap Esc always stops control.',
+            label: SETTING_LABELS.pause_on_mouse_move,
+            onChange: value => set('pause_on_mouse_move', value)
+          }, 'pause-on-mouse-move'),
           jsx(AccessibilityStatus, { granted: status?.accessibility_granted, profile }, 'accessibility'),
           jsx(Choice, {
             label: 'Default video on call start',
@@ -2555,7 +2566,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.0' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.1' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

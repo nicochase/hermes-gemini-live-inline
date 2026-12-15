@@ -222,6 +222,19 @@ function toolResponses(socket) {
   return socket.frames.flatMap(frame => frame.toolResponse?.functionResponses ?? [])
 }
 
+test('the engine forwards the saved mouse pause setting to the overlay and call state', async t => {
+  const syncs = []
+  const h = harness(t, {
+    rest: path => path === '/session' ? { ...skydiveSession, pause_on_mouse_move: true } : undefined,
+    overlayState: async body => { syncs.push(body); return { ok: true } },
+  })
+  await h.engine.start()
+  assert.equal(h.engine.getState().pauseOnMouseMove, true)
+  assert.equal(syncs[0].pause_on_mouse_move, true)
+  await h.advance(1500)
+  assert.equal(syncs[1].pause_on_mouse_move, true)
+})
+
 test('desktop_action stays local in engine-first mode and sends a fresh frame after 180 ms', async t => {
   const actions = [], composer = []
   let polls = 0
@@ -784,10 +797,11 @@ test('the notch receives call state changes and dispatches heartbeat actions', a
     overlayStop: async () => { stops += 1 },
   })
   await h.engine.start()
+  assert.equal(h.engine.getState().pauseOnMouseMove, false)
   assert.deepEqual(syncs, [{ body: {
     active: true, bot_name: 'Demo Assistant', phase: 'listening', muted: false,
     source: 'display:1', sharing: false, show_notch: true,
-    control_enabled: false, control_paused: false, pending_approval: null,
+    control_enabled: false, pause_on_mouse_move: false, control_paused: false, pending_approval: null,
   }, profile: { profile: 'assistant' } }])
   h.socket.onclose()
   await settle()
@@ -2748,7 +2762,7 @@ test('engine-first submits silent questions and replaces an unverified answer wi
   let admission = 0
   const h = harness(t, { rpc: () => ({ status: admission ? 'queued' : 'started', admission_id: String(++admission) }) })
   await h.engine.start()
-  const utterances = ['  Are you still there?  ', 'Why?', 'Who', '  Check  the figures.\nPlease.  ']
+  const utterances = ['  Is the report ready?  ', 'Why?', 'Who', '  Check  the figures.\nPlease.  ']
   for (const [i, text] of utterances.entries()) {
     h.input(text)
     h.socket.message({ serverContent: {
@@ -2762,6 +2776,51 @@ test('engine-first submits silent questions and replaces an unverified answer wi
   assert.equal(h.engine.getState().rantBuffer, '')
   assert.deepEqual(clientTexts(h.socket), [])
   assert.equal(h.requests.some(request => request.path === '/log-turn'), false)
+})
+
+test('engine-first keeps live-call questions with Gemini and delegates a combined work request', async t => {
+  const h = harness(t, { delegationMode: 'engine_first' })
+  await h.engine.start({ videoMode: 'screen' })
+  assert.equal(h.engine.getState().videoMode, 'screen')
+  const turns = [
+    ['Can you see my screen?', 'Yes, your screen is visible.'],
+    ['Can you hear me?', 'Yes, I can hear you.'],
+    ['Do you see my screen?', 'Yes, I can see it.'],
+    ['Can you see this?', 'Yes, it is visible.'],
+    ['What’s on my screen?', 'A browser window.'],
+    ['What is on my screen?', 'A browser window.'],
+    ['Do you hear me?', 'Yes, I hear you.'],
+    ['Are you listening?', 'Yes, I am.'],
+    ['Are you still there?', 'Yes, I am here.'],
+    ['Are you paused?', 'Control is active.'],
+    ['Why are you paused?', "I'll check."],
+    ['Did you pause?', 'Control is active.'],
+  ]
+  for (const [question, reply] of turns) {
+    h.input(question)
+    h.socket.message({ serverContent: { outputTranscription: { text: reply }, turnComplete: true } })
+    await settle()
+  }
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(clientTexts(h.socket), [])
+  assert.deepEqual(h.requests.filter(request => request.path === '/log-turn').map(request => request.opts.body.user_text),
+    turns.map(([question]) => question))
+
+  const request = 'Can you see my screen and fix the bug?'
+  h.input(request)
+  h.socket.message({ serverContent: { outputTranscription: { text: 'Yes, I can.' }, turnComplete: true } })
+  await settle()
+  assert.deepEqual(h.calls.map(call => [call.method, call.params.text]), [['prompt.submit', request]])
+})
+
+test('engine-first prompts Gemini to answer a silent call-status question', async t => {
+  const h = harness(t, { delegationMode: 'engine_first' })
+  await h.engine.start()
+  h.input('Are you still there?')
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await settle()
+  assert.deepEqual(h.calls, [])
+  assert.match(clientTexts(h.socket)[0], /^\[Reply reminder\]/)
 })
 
 test('interrupting undelegated chatter preserves the earlier request and delegates a fresh turn', async t => {
@@ -4143,4 +4202,16 @@ test('stopping a call resolves pending proactive settings without opening anothe
   await h.advance(13000)
   assert.equal(h.sockets.length, 1)
   assert.equal(h.timers.size, 0)
+})
+
+test('standalone short status acknowledgements without user text are not logged as voice notes', async t => {
+  const logged = []
+  const h = harness(t, { logTurn: body => { logged.push(body); return { ok: true } } })
+  await h.engine.start()
+  for (const filler of ['Checking on that key now.', 'Going to a different site.', 'Got it, picking a new site.']) {
+    h.socket.message({ serverContent: { outputTranscription: { text: filler } } })
+    h.socket.message({ serverContent: { turnComplete: true } })
+    await h.advance(400)
+  }
+  assert.equal(logged.length, 0)
 })
