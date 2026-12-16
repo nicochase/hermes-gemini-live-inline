@@ -1496,7 +1496,6 @@ function LiveStrip() {
 
 // Keys are the plugin's /settings keys.
 const SETTING_DEFAULTS = {
-  fallback_to_default_key: true,
   model: 'gemini-4-live',
   voice: 'Kore',
   thinking_level: 'minimal',
@@ -1504,7 +1503,6 @@ const SETTING_DEFAULTS = {
   silence_duration_ms: 700,
   settle_ms: 200,
   default_rant_lock: false,
-  log_all_turns: true,
   google_search: false,
   instructions: '',
   proactive_video: true,
@@ -1518,7 +1516,6 @@ const SETTING_DEFAULTS = {
 }
 
 const SETTING_LABELS = {
-  fallback_to_default_key: 'Use default profile key if unset',
   model: 'Model',
   voice: 'Voice',
   thinking_level: 'Thinking level',
@@ -1526,7 +1523,6 @@ const SETTING_LABELS = {
   silence_duration_ms: 'End-of-turn pause',
   settle_ms: 'Handoff buffer',
   default_rant_lock: 'Start calls in Rant Lock',
-  log_all_turns: 'Log all voice turns to chat',
   google_search: 'Google Search grounding',
   instructions: 'Voice instructions',
   proactive_video: 'Proactive video',
@@ -1785,11 +1781,7 @@ function SettingsPage() {
       }
 
       const ignored = (result?.ignored || []).filter(key => key in patch)
-      if (Object.hasOwn(patch, 'fallback_to_default_key') && !stale()) {
-        await reload(stale)
-      } else {
-        await load(stale)
-      }
+      await load(stale)
       setDrafts(all => {
         const next = { ...all[profile] }
 
@@ -1895,16 +1887,13 @@ function SettingsPage() {
   const keyFound = status ? (status.key_found ?? status.has_key ?? status.api_key_present) : row?.key_found
   const keyMissing = keyFound !== undefined && !keyFound
   const keySource = (status ? status.key_source : row?.key_source) || ''
-  const borrowed = !isDefault && Boolean(keyFound) && (status?.key_fallback || /fallback/i.test(keySource))
-  const keyText = borrowed
-    ? `Using ${mainName}'s key`
-    : keyFound
-      ? `Found${keySource ? ` (${keySource})` : ''}`
-      : keyMissing
-        ? 'Not found'
-        : busy
-          ? 'Checking...'
-          : 'Unknown'
+  const keyText = keyFound
+    ? `Found${keySource ? ` (${keySource})` : ''}`
+    : keyMissing
+      ? 'Not found'
+      : busy
+        ? 'Checking...'
+        : 'Unknown'
 
   const screen = status && (status.screen_capture ?? status.screen)
   const screenText =
@@ -1939,9 +1928,7 @@ function SettingsPage() {
             : 'Not available. Install and enable the plugin for this profile.'
 
   const unsupported = status?.settings
-    ? Object.keys(SETTING_DEFAULTS).filter(
-        key => !(key in status.settings) && !(isDefault && key === 'fallback_to_default_key')
-      )
+    ? Object.keys(SETTING_DEFAULTS).filter(key => !(key in status.settings))
     : []
 
   const options = row ? rows : [{ name: profile }, ...rows]
@@ -2020,17 +2007,10 @@ function SettingsPage() {
             className: 'gli-field',
             children: [jsx('span', { className: 'gli-label', children: 'API key' }), jsx('span', { children: keyText })]
           }, 'key-status'),
-          isDefault
-            ? null
-            : jsx(Toggle, {
-                checked: form.fallback_to_default_key,
-                label: `Use ${mainName}'s key if unset`,
-                onChange: value => set('fallback_to_default_key', value)
-              }, 'fallback'),
           jsx('div', {
             className: keyMissing ? 'gli-error' : 'gli-hint',
             role: keyMissing ? 'alert' : undefined,
-            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.${keyMissing && !isDefault ? ` You can also turn on "Use ${mainName}'s key if unset" and save.` : ''}`
+            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
           }, 'key-hint')
         ]
       }),
@@ -2167,11 +2147,6 @@ function SettingsPage() {
             onChange: value => set('default_rant_lock', value)
           }, 'rant'),
           jsx(Toggle, {
-            checked: form.log_all_turns,
-            label: 'Log all voice turns to chat',
-            onChange: value => set('log_all_turns', value)
-          }, 'log'),
-          jsx(Toggle, {
             checked: form.google_search,
             hint: 'May hit quota limits on free keys',
             label: 'Google Search grounding',
@@ -2295,8 +2270,7 @@ const QUICK_SWITCHES = [
   ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
   ['screen_overlay', 'Screen notch & drawing', 'Show the call pill and allow drawings on your shared screen'],
   ['desktop_control', SETTING_LABELS.desktop_control, 'Let Gemini operate your shared macOS screen'],
-  ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
-  ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
+  ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send']
 ]
 const QUICK_SEGMENTS = [
   ['default_video_mode', 'Start with video', VIDEO_OPTIONS.map(([id, label]) => ({ id, label }))],
@@ -2574,7 +2548,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.3' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.4' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

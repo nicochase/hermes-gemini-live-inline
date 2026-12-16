@@ -14,8 +14,8 @@ It installs as a standalone Hermes plugin and makes no edits to the Hermes app o
 - **Spoken summaries:** Short answers are spoken directly. For longer replies and lists, Gemini aims for one or two sentences with the outcome and any decision you need to make. The full response stays in chat. For very long replies, the plugin keeps the opening and ending and looks for a short approval or blocker in the middle. Excerpts can miss details. Check the full answer before approving anything.
 - **Rant Lock:** keep your turn open through long thinking pauses, then send it all at once.
 - **Voice switcher in chat:** change voice mid call. Voices with a bundled recording preview with zero tokens.
-- **Quick settings:** the arrow beside the call button (`[👁 ^]`) opens voice with previews (bundled recordings use zero tokens), End-of-turn pause, Handoff buffer, Proactive video, Start in Rant Lock, Log voice turns, default video and Delegation. Pause and buffer changes apply from the next call.
-- **Settings for each profile:** model, voice, delegation style, End-of-turn pause, Handoff buffer, voice instructions, video frame rate, size and quality, transcript logging, default key fallback, and copying settings between profiles.
+- **Quick settings:** the arrow beside the call button (`[👁 ^]`) opens voice with previews (bundled recordings use zero tokens), End-of-turn pause, Handoff buffer, Proactive video, Start in Rant Lock, default video and Delegation. Pause and buffer changes apply from the next call.
+- **Settings for each profile:** model, voice, delegation style, End-of-turn pause, Handoff buffer, voice instructions, video frame rate, size and quality, and copying settings between profiles.
 
 **End-of-turn pause** defaults to 700 ms of silence. A ready reply also waits for this pause after the last transcribed words. **Handoff buffer** defaults to 200 ms to catch trailing words before a voice tool sends your request to chat. Saved timing values take precedence over these defaults.
 
@@ -49,7 +49,7 @@ Get a key from [Google AI Studio](https://aistudio.google.com/apikey), then use 
 - **Hermes Settings → Providers → API Keys:** add your Gemini key.
 - **Terminal:** `hermes config set GEMINI_LIVE_API_KEY <key>` gives this plugin a key of its own.
 
-The plugin looks for `GEMINI_LIVE_API_KEY`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY`. A profile with none of them borrows the default profile's key unless you turn that off (`fallback_to_default_key`).
+The plugin looks for `GEMINI_LIVE_API_KEY`, then `GEMINI_API_KEY`, then `GOOGLE_API_KEY` in the active profile's secret scope. Each profile uses its own configured key; if none is set, configure one in Hermes Settings or via `hermes config set GEMINI_LIVE_API_KEY <key>`.
 
 Voice, model and the other options are under **Settings → Plugins → Gemini 4 Live (Inline)**. To check the setup from a terminal:
 
@@ -108,13 +108,14 @@ The floating pill stays visible during control, and its **Pause** button stops c
 - Profile names, `profile.yaml` display names, and which profiles have this plugin and a key, for the Settings profile switcher.
 - The active profile's `SOUL.md` for voice identity when no custom Hermes voice instructions are set.
 - Settings are saved under `plugins.entries.gemini-live-inline.settings` in a profile's `config.yaml`, including a profile you copy settings to.
-- With `log_all_turns` on (the default), spoken turns the voice answers itself are added to the chat in that profile's `state.db`.
+- Delegated voice tasks are sent through Hermes's chat RPC and logged by Hermes normally. Direct voice-only banter is not written directly to `state.db`.
+- Read-only primary-key lookups against the active profile's `state.db` (`mode=ro`) distinguish user-initiated turns from background updates when speaking replies.
 - Bundled recordings in `assets/voice-previews/*.mp3` are played for previews with no key and no network call.
 - `scripts/sync_profiles.py` runs only when you run it: it copies the plugin into your other profiles and enables it there.
 
 ### Credentials
 
-Keys are read through Hermes's `agent.secret_scope`. The plugin never reads `.env` or `auth.json` itself and never writes a key. If you type a literal `api_key` into this plugin's settings in `config.yaml`, it is read through Hermes's config loader and takes priority.
+Keys are read strictly through the active profile's `agent.secret_scope.get_secret` API. The plugin never reads `.env`, `auth.json`, raw process environment variables, or literal `api_key` settings from `config.yaml`, never writes a key, and never switches to another profile to borrow one.
 
 ### Not included
 

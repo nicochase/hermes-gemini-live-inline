@@ -38,7 +38,7 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live-inline"
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 TOKEN_URL = f"{API_ROOT}/v1beta/auth_tokens"
@@ -49,7 +49,6 @@ WS_URL = ("wss://generativelanguage.googleapis.com/ws/"
           "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained")
 
 KEY_ENV_NAMES = ("GEMINI_LIVE_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
-FALLBACK_KEY_SOURCE = "default profile fallback"
 
 VOICE_CACHE_SECONDS = 600
 TTS_MODEL = "gemini-3.8-flash-tts"
@@ -149,7 +148,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "silence_duration_ms": 700,
     "google_search": False,
     "instructions": "",
-    "log_all_turns": True,
     "delegation_mode": "engine_first",
     "default_video_mode": "off",
     "default_rant_lock": False,
@@ -157,7 +155,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "video_fps": 1.0,
     "screen_max_width": FRAME_MAX_WIDTH,
     "screen_quality": FRAME_QUALITY,
-    "fallback_to_default_key": True,
 }
 _BOOL_SETTINGS = tuple(key for key, value in DEFAULT_SETTINGS.items() if isinstance(value, bool))
 
@@ -420,11 +417,11 @@ def _save_settings(patch: dict[str, Any]) -> dict[str, Any]:
 # ── credentials ─────────────────────────────────────────────────────────────────────────────────
 
 def _secret(name: str) -> str:
-    """One credential by env name, through Hermes's secret scope. No file is read here. Never logged."""
+    """One credential by env name, strictly through Hermes's active profile secret scope."""
     try:
         from agent.secret_scope import get_secret
-    except ImportError:  # outside Hermes (standalone tests)
-        return (os.environ.get(name) or "").strip()
+    except ImportError:
+        return ""
     try:
         return (get_secret(name) or "").strip()
     except Exception as exc:  # UnscopedSecretError outside a profile scope
@@ -432,44 +429,13 @@ def _secret(name: str) -> str:
         return ""
 
 
-def _own_api_key() -> tuple[str, str]:
-    """``(key, source)`` held by the active profile itself; ``("", "")`` when it has none."""
-    configured = _raw_settings().get("api_key")
-    if isinstance(configured, str) and configured.strip() and "${" not in configured:
-        return configured.strip(), "plugin setting api_key"
+def resolve_api_key() -> tuple[str, str]:
+    """``(key, source)`` from the active profile's public secret API; ``("", "")`` when unset."""
     for name in KEY_ENV_NAMES:
         value = _secret(name)
         if value:
             return value, name
     return "", ""
-
-
-def _default_home_if_other() -> Optional[Path]:
-    """The default profile's home when the active profile is a different one, else ``None``."""
-    try:
-        from hermes_constants import get_default_hermes_root, get_hermes_home
-    except ImportError:  # outside Hermes there is only one profile
-        return None
-    root = get_default_hermes_root()
-    return None if get_hermes_home().resolve() == root.resolve() else root
-
-
-def resolve_api_key() -> tuple[str, str]:
-    """``(key, source)`` for the active profile, borrowing the default profile's key when this one
-    has none and ``fallback_to_default_key`` is on."""
-    key, source = _own_api_key()
-    if key or not load_settings()["fallback_to_default_key"]:
-        return key, source
-    root = _default_home_if_other()
-    if root is None:
-        return "", ""
-    try:
-        with _home_scope(root):
-            key, _ = _own_api_key()
-    except Exception as exc:
-        logger.debug("%s: default profile key unreadable (%s)", PLUGIN_ID, type(exc).__name__)
-        return "", ""
-    return (key, FALLBACK_KEY_SOURCE) if key else ("", "")
 
 
 def _require_key() -> str:
@@ -482,19 +448,45 @@ def _require_key() -> str:
 
 # ── Google REST ─────────────────────────────────────────────────────────────────────────────────
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so credential headers cannot follow a redirect to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP {code} redirect", headers, fp)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP {code} redirect", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _google_request(url: str, key: str, body: Optional[dict] = None) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method="POST" if data else "GET",
                                  headers={"x-goog-api-key": key, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=HTTP_TIMEOUT) as resp:
             return json.load(resp)
     except urllib.error.HTTPError as exc:
         try:
-            detail = json.loads(exc.read().decode() or "{}").get("error", {}).get("message", "")
-        except Exception:
-            detail = ""
-        raise GeminiApiError(exc.code, scrub(detail, key) or f"Gemini API returned HTTP {exc.code}") from None
+            if 300 <= exc.code < 400:
+                raise GeminiApiError(
+                    exc.code,
+                    f"Gemini API returned an unexpected HTTP {exc.code} redirect; refused.",
+                ) from None
+            try:
+                detail = json.loads(exc.read().decode() or "{}").get("error", {}).get("message", "")
+            except Exception:
+                detail = ""
+            raise GeminiApiError(exc.code, scrub(detail, key) or f"Gemini API returned HTTP {exc.code}") from None
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except urllib.error.URLError as exc:
         raise GeminiApiError(0, f"Could not reach the Gemini API: {scrub(exc.reason, key)}") from None
     except (OSError, ValueError) as exc:  # read timeout or a non-JSON body
@@ -1196,7 +1188,7 @@ def _create_session(body: dict[str, Any]) -> dict[str, Any]:
     # ``proactive_video`` is what this call runs with; ``proactive_video_pref`` is the saved toggle.
     return {**{name: opts[name] for name in DEFAULT_SETTINGS},
             "proactive_video_pref": settings["proactive_video"],
-            "log_all_turns": settings["log_all_turns"], "rant_lock": opts["rant_lock"],
+            "rant_lock": opts["rant_lock"],
             "overlay_supported": sys.platform == "darwin",
             "accessibility_granted": accessibility_access(),
             "token": token, "ws_url": WS_URL, "expires_at": _iso(expires), "resumed": bool(handle)}
@@ -1991,73 +1983,6 @@ def list_profiles() -> dict[str, Any]:
             "key_source": source,
         })
     return {"ok": True, "profiles": rows}
-
-
-# ── transcript ──────────────────────────────────────────────────────────────────────────────────
-
-def _live_chat(session_id: str) -> tuple[Any, Optional[dict[str, Any]]]:
-    """``(gateway, chat)`` when the chat is open in this backend, else ``(None, None)``.
-
-    Desktop names an open chat by its runtime id; ``state.db`` keys it by ``session_key``.
-    """
-    gateway = sys.modules.get("tui_gateway.server")
-    chat = getattr(gateway, "_sessions", {}).get(session_id)
-    if isinstance(chat, dict) and chat.get("session_key"):
-        return gateway, chat
-    return None, None
-
-
-def log_voice_turn(session_id: Any, user_text: Any, assistant_text: Any,
-                   profile: Any = None, stored_session_id: Any = None) -> dict[str, Any]:
-    """Append one spoken turn the voice answered itself to the chat's transcript.
-
-    ``session_id`` is an open chat's runtime id or a stored id. An open chat is written to its
-    own profile, and gets its row first if voice is all it has had. ``stored_session_id`` names
-    the same chat in ``state.db`` for a backend that does not hold it open (the Desktop request
-    follows focus, so it can reach another backend than the chat's). Delegated turns are already
-    logged by Hermes, so the client only sends direct ones. Failures come back as ``{"ok": False, "error": ...}``; ``logged`` counts the rows written.
-    """
-    session_id = session_id.strip() if isinstance(session_id, str) else ""
-    stored_session_id = stored_session_id.strip() if isinstance(stored_session_id, str) else ""
-    turns = [(role, text.strip()) for role, text in (("user", user_text), ("assistant", assistant_text))
-             if isinstance(text, str) and text.strip()]
-    if not session_id:
-        return {"ok": False, "logged": 0, "error": "session_id is required."}
-    if not turns:
-        return {"ok": False, "logged": 0, "error": "Nothing to log."}
-    logged = 0
-    try:
-        home = profile_home(profile)
-        gateway, chat = _live_chat(session_id)
-        if chat is not None:
-            from hermes_constants import get_process_hermes_home
-            home = Path(chat.get("profile_home") or get_process_hermes_home())
-        with _home_scope(home):
-            if not load_settings()["log_all_turns"]:
-                return {"ok": True, "logged": 0, "skipped": "log_all_turns is off"}
-            from hermes_constants import get_hermes_home
-            if chat is not None:
-                session_id = chat["session_key"]
-                gateway._ensure_session_db_row(chat)  # no-op once the row exists
-            elif stored_session_id:
-                session_id = stored_session_id
-            path = get_hermes_home() / "state.db"
-            missing = {"ok": False, "logged": 0, "error": "That chat is not saved yet."}
-            if not path.is_file():  # opening would create an empty store
-                return missing
-            from hermes_state import SessionDB
-            with SessionDB(db_path=path) as db:
-                if db.get_session(session_id) is None:
-                    return missing
-                for role, text in turns:
-                    db.append_message(session_id, role, text)
-                    logged += 1
-    except GeminiApiError as exc:
-        return {"ok": False, "logged": logged, "error": str(exc)}
-    except Exception as exc:
-        logger.warning("%s: voice turn not logged (%s)", PLUGIN_ID, type(exc).__name__)
-        return {"ok": False, "logged": logged, "error": f"Could not log the turn ({type(exc).__name__})."}
-    return {"ok": True, "logged": logged}
 
 
 # ── turn origin ─────────────────────────────────────────────────────────────────────────────────

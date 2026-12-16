@@ -1,8 +1,8 @@
 """Gemini Live Inline backend routes, mounted at ``/api/plugins/gemini-live-inline/``.
 
 Every request runs inside the requesting profile's scope, so the key and settings resolve per
-profile. ``profile`` (query or body) names another one, for the Settings profile switcher and the
-transcript log. The Gemini key never leaves this process: the client gets a single-use ephemeral token.
+profile. ``profile`` (query or body) names another one, for the Settings profile switcher.
+The Gemini key never leaves this process: the client gets a single-use ephemeral token.
 """
 
 from __future__ import annotations
@@ -78,13 +78,6 @@ async def post_copy_settings(body: dict[str, Any]) -> dict[str, Any]:
 async def create_session(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
     body = {**body, "profile": body.get("profile") or profile}
     return {"ok": True, **await _call(core.create_session, body)}
-
-
-@router.post("/log-turn")
-async def log_turn(body: dict[str, Any], profile: Optional[str] = None) -> dict[str, Any]:
-    return await _call(core.log_voice_turn, body.get("session_id"), body.get("user_text"),
-                       body.get("assistant_text"), body.get("profile") or profile,
-                       body.get("stored_session_id"))
 
 
 @router.get("/turn-origin")

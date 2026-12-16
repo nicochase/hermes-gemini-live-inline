@@ -79,6 +79,21 @@ def as_wav(audio: bytes) -> bytes:
                        24000, 48000, 2, 16, b"data", len(audio)) + audio
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so the API key header cannot follow a redirect to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP {code} redirect", headers, fp)
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, f"Refused HTTP {code} redirect", headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def synthesize(voice: str, key: str) -> bytes:
     body = json.dumps({
         "model": MODEL,
@@ -95,18 +110,26 @@ def synthesize(voice: str, key: str) -> bytes:
     for attempt in range(1, ATTEMPTS + 1):
         delay = 2 ** attempt + random.random()
         try:
-            with urllib.request.urlopen(request, timeout=90) as response:
+            with _NO_REDIRECT_OPENER.open(request, timeout=90) as response:
                 return as_wav(audio_bytes(json.load(response)))
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", "replace").replace(key, "[redacted]")[:300]
-            if attempt == ATTEMPTS or not (error.code == 429 or error.code >= 500):
-                raise RuntimeError(f"HTTP {error.code}: {detail}") from None
-            retry_after = error.headers.get("Retry-After", "")
-            if retry_after.isdigit():
-                if int(retry_after) > MAX_WAIT:  # a daily quota: rerun later, finished clips are skipped
+            try:
+                if 300 <= error.code < 400:
+                    raise RuntimeError(f"Refused unexpected HTTP {error.code} redirect") from None
+                detail = error.read().decode("utf-8", "replace").replace(key, "[redacted]")[:300]
+                if attempt == ATTEMPTS or not (error.code == 429 or error.code >= 500):
                     raise RuntimeError(f"HTTP {error.code}: {detail}") from None
-                delay = max(delay, int(retry_after))
-            reason = f"HTTP {error.code}"
+                retry_after = error.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    if int(retry_after) > MAX_WAIT:  # a daily quota: rerun later, finished clips are skipped
+                        raise RuntimeError(f"HTTP {error.code}: {detail}") from None
+                    delay = max(delay, int(retry_after))
+                reason = f"HTTP {error.code}"
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
         except (urllib.error.URLError, TimeoutError, ConnectionError, ValueError) as error:
             if attempt == ATTEMPTS:
                 raise RuntimeError(type(error).__name__) from None

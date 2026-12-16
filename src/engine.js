@@ -10,8 +10,6 @@ const CONTROL_PAUSED_ERROR = 'Control is paused because the user took control. W
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
 const INLINE_LIVE_CAPTION_LIMIT = 600
-const DEFERRED_LOG_LIMIT = 8
-const DEFERRED_LOG_MAX_AGE_MS = 120000
 const RECENT_TURN_MS = 30000
 const RECENT_COMPLETION_MS = 60000
 const RECENT_READBACK_MS = 180000
@@ -527,7 +525,6 @@ function createInlineLiveEngine(deps) {
     for (const verification of task.verifications) verification.cancel()
     updateTask(task, status)
     if (!quiet) taskResult(text)
-    if (live) drainDeferredLogs(live)
     if (!tasks.size) {
       deliverNotices()
       for (const resolve of idleWaiters.splice(0)) resolve()
@@ -861,7 +858,6 @@ function createInlineLiveEngine(deps) {
     run.externalPartial = ''
     run.activeTurnIsBackground = false
     run.turnCompletedByMessage = false
-    drainDeferredLogs(run)
   }
 
   const unsubscribe = onEvent?.('*', function onChatEvent(event) {
@@ -1550,75 +1546,10 @@ function createInlineLiveEngine(deps) {
     run.playing.set(source, gain)
   }
 
-  async function logVoiceTurn(run, sessionId, userText, assistantText) {
-    try {
-      sessionId ||= run.createdSessionId || await run.session
-      if (disposed || tasks.size || run.chatBusy) return false
-      if (!sessionId && wordCount(userText) >= 3) sessionId = await createChat(run)
-      if (disposed || tasks.size || run.chatBusy) return false
-      if (!sessionId) return true
-      // ctx.rest follows focus, so the backend answering may not hold the open chat. The stored
-      // id still finds it in that profile's state.db.
-      const stored = run.storedSessionId && sessionId !== run.createdSessionId ? { stored_session_id: run.storedSessionId } : {}
-      const result = await rest('/log-turn', {
-        method: 'POST',
-        body: { session_id: sessionId, ...stored, ...run.profileFields, user_text: userText, assistant_text: assistantText },
-      })
-      // An explicit refusal with zero rows can be retried. A partial write must not be replayed.
-      if (result?.ok === false && !result.logged) return 'retry'
-    } catch { /* A transport failure cannot tell us whether the write happened. */ }
-    return true
-  }
-
-  function drainDeferredLogs(run) {
-    if (run.logging) return run.logging
-    if (disposed || tasks.size || run.chatBusy || !run.deferredLogs.length) return
-    if (run.logRetry && !run.stopping) return
-    clearTimeoutImpl(run.logRetry)
-    run.logRetry = null
-    run.logging = Promise.resolve().then(async () => {
-      while (!disposed && !tasks.size && !run.chatBusy && run.deferredLogs.length) {
-        const { at, sessionId, userText, assistantText } = run.deferredLogs[0]
-        if (nowImpl() - at < DEFERRED_LOG_MAX_AGE_MS) {
-          const result = await logVoiceTurn(run, sessionId, userText, assistantText)
-          if (result === 'retry') {
-            if (!run.stopping && live === run) {
-              run.logRetry = setTimeoutImpl(() => {
-                run.logRetry = null
-                drainDeferredLogs(run)
-              }, Math.min(1000, Math.max(0, at + DEFERRED_LOG_MAX_AGE_MS - nowImpl())))
-            }
-            return
-          }
-          // Keep the entry queued if the chat gets busy while resolving its session.
-          if (!result) return
-        }
-        run.deferredLogs.shift()
-      }
-    }).finally(() => {
-      run.logging = null
-    })
-    return run.logging
-  }
-
-  function settleDirectTurn(run, wasReadback = false) {
+  function settleDirectTurn() {
     if (asked || pendingRant || submittedUtterance === utterance) return
-    const userText = state.rantBuffer.trim()
-    let assistantText = (spoken || modelText).trim()
     spoken = modelText = ''
     setBuffer('')
-    if (run.localVisualUtterance === utterance) return
-    const sessionId = callSession(run)
-    if (wasReadback || matchesReadback(run, contentWords(assistantText))) assistantText = ''
-    if (!run.logAllTurns || (!userText && (!assistantText.replace(ACKNOWLEDGEMENT_PREFIX, '') ||
-      /^(?:uh|um|hmm|mm-hmm)[.!\s]*$/i.test(assistantText) ||
-      (assistantText.length <= 100 && /^(?:(?:got it|okay|ok|sure|alright|all right)[,.\s]+)?(?:checking|looking|going to|picking|opening|clicking|working|adjusting|switching|updating|sending|pulling|running|searching|grabbing|fetching|on it|one sec|one moment|just a sec|hang on|hold on|let me|i(?:'ll| am|'m) (?:check|look|go|open|click|work|adjust|pull|run|search|grab|fetch|pick))\b/i.test(assistantText))))) return
-    if (assistantText && run.delegationMode === 'engine_first') assistantText = `[Voice note, not verified by Hermes]: ${assistantText}`
-    while (run.deferredLogs.length && nowImpl() - run.deferredLogs[0].at >= DEFERRED_LOG_MAX_AGE_MS && !run.logging) {
-      run.deferredLogs.shift()
-    }
-    if (run.deferredLogs.length < DEFERRED_LOG_LIMIT) run.deferredLogs.push({ at: nowImpl(), sessionId, userText, assistantText })
-    drainDeferredLogs(run)
   }
 
   function handleFrame(connection, frame) {
@@ -1849,7 +1780,7 @@ function createInlineLiveEngine(deps) {
       eligible
     if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
       // The user asked something and got silence, or spoke over a result being read aloud.
-      // Ask once for the answer and keep the turn open so the reply is logged beside it.
+      // Ask once for the answer and keep the turn open until the reply finishes.
       replyNudged = sendText(wasReadback
         ? `[Reply reminder] While you were reading that result, the user said: "${heard.slice(-600)}". Answer it now, or call ask_hermes if it is about their work.`
         : '[Reply reminder] The user finished speaking and is waiting. Answer now, or call ask_hermes if it is about their work.')
@@ -1863,7 +1794,7 @@ function createInlineLiveEngine(deps) {
       !(engineFirst && isLiveCallMetaQuestion(heard)) && detectUnfiredPromise(said)) {
       promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
     }
-    settleDirectTurn(run, wasReadback)
+    settleDirectTurn()
     deliverNotices()
     return false
   }
@@ -2046,7 +1977,6 @@ function createInlineLiveEngine(deps) {
             proactivePref: proactivePref ?? result.proactive_video_pref ?? result.proactive_video ?? false,
             delegationMode,
             rantLock: effectiveRantLock,
-            logAllTurns: result.log_all_turns !== false,
             screenOverlay: result.overlay_supported === true && result.screen_overlay !== false,
             desktopControl: result.desktop_control === true && result.overlay_supported !== false,
             pauseOnMouseMove: result.pause_on_mouse_move === true,
@@ -2082,7 +2012,7 @@ function createInlineLiveEngine(deps) {
           run.abortSetup = null
         }
         if (live !== run || run.stopping || !properties) return
-        const { model, runtime, logAllTurns, defaultVideoMode } = properties
+        const { model, runtime, defaultVideoMode } = properties
         const previousRuntime = run.runtime
         const hadOverlay = run.screenOverlay || run.desktopControl
         const optionsChanged = voice !== run.voice || rantLock !== run.rantLock
@@ -2091,7 +2021,6 @@ function createInlineLiveEngine(deps) {
         if (rantLock === run.rantLock) run.rantLock = properties.rantLock
         run.delegationMode = properties.delegationMode
         run.runtime = runtime
-        run.logAllTurns = run.allowLogging && logAllTurns
         run.screenOverlay = properties.screenOverlay && !run.overlayUnavailable
         run.pauseOnMouseMove = properties.pauseOnMouseMove
         if (!run.refreshControl) {
@@ -2477,9 +2406,8 @@ function createInlineLiveEngine(deps) {
     const run = {
       playbackTurn: 0, resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
       lastInputAt: 0, lastReadbackEndedAt: 0, profileFields: profileFields(),
-      allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
-      chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
+      chatBusy: false, chatAdmission: null, externalPartial: '',
       annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false, pauseOnMouseMove: false,
       recentCompletions: new Map(), pendingOriginChecks: new Set(),
       recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
@@ -2577,17 +2505,12 @@ function createInlineLiveEngine(deps) {
     run.silentGain?.disconnect()
     stopTracks(run.micStream)
     flushAudio(run)
-    if (!run.chatBusy && !tasks.size) {
-      const draining = drainDeferredLogs(run)
-      if (draining) await draining
-    }
-    clearTimeoutImpl(run.logRetry)
     if (run.connection) closeSocket(run.connection)
     live = null
     publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0,
       userTranscript: '', modelTranscript: '', unconfirmedCorrection: '' })
     // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
-    void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
+    void tasksSettled().finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
       try { await ctx?.close() } catch { /* already closed */ }
     }))

@@ -1,5 +1,5 @@
 name: gemini-live-inline
-version: 0.2.3
+version: 0.2.4
 manifest_version: 2
 api_version: 1
 description: "Inline Gemini Live voice and vision for Hermes: talk in the open chat, share screen or camera, delegate work to your agent. Bring your own Gemini API key."
@@ -61,11 +61,6 @@ config_schema:
     default: 700
     label: "End-of-turn pause (ms)"
     description: "Silence that ends your turn (700 = snappy, 1200 = normal, 1800 = patient). Use Rant Lock for unlimited pauses."
-  log_all_turns:
-    type: bool
-    default: true
-    label: "Log every spoken turn"
-    description: "Save what you and the voice say in the chat, including turns it answers itself."
   google_search:
     type: bool
     default: false
@@ -112,8 +107,3 @@ config_schema:
     default: 82
     label: "Screen frame quality"
     description: "JPEG quality (40 to 95)."
-  fallback_to_default_key:
-    type: bool
-    default: true
-    label: "Borrow the default profile's key"
-    description: "Use the default profile's Gemini key when this bot has none of its own."

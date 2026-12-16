@@ -40,8 +40,6 @@ const CONTROL_PAUSED_ERROR = 'Control is paused because the user took control. W
 const INLINE_LIVE_PLAYBACK_RATE = 24000
 const INLINE_LIVE_RESULT_LIMIT = 2000
 const INLINE_LIVE_CAPTION_LIMIT = 600
-const DEFERRED_LOG_LIMIT = 8
-const DEFERRED_LOG_MAX_AGE_MS = 120000
 const RECENT_TURN_MS = 30000
 const RECENT_COMPLETION_MS = 60000
 const RECENT_READBACK_MS = 180000
@@ -557,7 +555,6 @@ function createInlineLiveEngine(deps) {
     for (const verification of task.verifications) verification.cancel()
     updateTask(task, status)
     if (!quiet) taskResult(text)
-    if (live) drainDeferredLogs(live)
     if (!tasks.size) {
       deliverNotices()
       for (const resolve of idleWaiters.splice(0)) resolve()
@@ -891,7 +888,6 @@ function createInlineLiveEngine(deps) {
     run.externalPartial = ''
     run.activeTurnIsBackground = false
     run.turnCompletedByMessage = false
-    drainDeferredLogs(run)
   }
 
   const unsubscribe = onEvent?.('*', function onChatEvent(event) {
@@ -1580,75 +1576,10 @@ function createInlineLiveEngine(deps) {
     run.playing.set(source, gain)
   }
 
-  async function logVoiceTurn(run, sessionId, userText, assistantText) {
-    try {
-      sessionId ||= run.createdSessionId || await run.session
-      if (disposed || tasks.size || run.chatBusy) return false
-      if (!sessionId && wordCount(userText) >= 3) sessionId = await createChat(run)
-      if (disposed || tasks.size || run.chatBusy) return false
-      if (!sessionId) return true
-      // ctx.rest follows focus, so the backend answering may not hold the open chat. The stored
-      // id still finds it in that profile's state.db.
-      const stored = run.storedSessionId && sessionId !== run.createdSessionId ? { stored_session_id: run.storedSessionId } : {}
-      const result = await rest('/log-turn', {
-        method: 'POST',
-        body: { session_id: sessionId, ...stored, ...run.profileFields, user_text: userText, assistant_text: assistantText },
-      })
-      // An explicit refusal with zero rows can be retried. A partial write must not be replayed.
-      if (result?.ok === false && !result.logged) return 'retry'
-    } catch { /* A transport failure cannot tell us whether the write happened. */ }
-    return true
-  }
-
-  function drainDeferredLogs(run) {
-    if (run.logging) return run.logging
-    if (disposed || tasks.size || run.chatBusy || !run.deferredLogs.length) return
-    if (run.logRetry && !run.stopping) return
-    clearTimeoutImpl(run.logRetry)
-    run.logRetry = null
-    run.logging = Promise.resolve().then(async () => {
-      while (!disposed && !tasks.size && !run.chatBusy && run.deferredLogs.length) {
-        const { at, sessionId, userText, assistantText } = run.deferredLogs[0]
-        if (nowImpl() - at < DEFERRED_LOG_MAX_AGE_MS) {
-          const result = await logVoiceTurn(run, sessionId, userText, assistantText)
-          if (result === 'retry') {
-            if (!run.stopping && live === run) {
-              run.logRetry = setTimeoutImpl(() => {
-                run.logRetry = null
-                drainDeferredLogs(run)
-              }, Math.min(1000, Math.max(0, at + DEFERRED_LOG_MAX_AGE_MS - nowImpl())))
-            }
-            return
-          }
-          // Keep the entry queued if the chat gets busy while resolving its session.
-          if (!result) return
-        }
-        run.deferredLogs.shift()
-      }
-    }).finally(() => {
-      run.logging = null
-    })
-    return run.logging
-  }
-
-  function settleDirectTurn(run, wasReadback = false) {
+  function settleDirectTurn() {
     if (asked || pendingRant || submittedUtterance === utterance) return
-    const userText = state.rantBuffer.trim()
-    let assistantText = (spoken || modelText).trim()
     spoken = modelText = ''
     setBuffer('')
-    if (run.localVisualUtterance === utterance) return
-    const sessionId = callSession(run)
-    if (wasReadback || matchesReadback(run, contentWords(assistantText))) assistantText = ''
-    if (!run.logAllTurns || (!userText && (!assistantText.replace(ACKNOWLEDGEMENT_PREFIX, '') ||
-      /^(?:uh|um|hmm|mm-hmm)[.!\s]*$/i.test(assistantText) ||
-      (assistantText.length <= 100 && /^(?:(?:got it|okay|ok|sure|alright|all right)[,.\s]+)?(?:checking|looking|going to|picking|opening|clicking|working|adjusting|switching|updating|sending|pulling|running|searching|grabbing|fetching|on it|one sec|one moment|just a sec|hang on|hold on|let me|i(?:'ll| am|'m) (?:check|look|go|open|click|work|adjust|pull|run|search|grab|fetch|pick))\b/i.test(assistantText))))) return
-    if (assistantText && run.delegationMode === 'engine_first') assistantText = `[Voice note, not verified by Hermes]: ${assistantText}`
-    while (run.deferredLogs.length && nowImpl() - run.deferredLogs[0].at >= DEFERRED_LOG_MAX_AGE_MS && !run.logging) {
-      run.deferredLogs.shift()
-    }
-    if (run.deferredLogs.length < DEFERRED_LOG_LIMIT) run.deferredLogs.push({ at: nowImpl(), sessionId, userText, assistantText })
-    drainDeferredLogs(run)
   }
 
   function handleFrame(connection, frame) {
@@ -1879,7 +1810,7 @@ function createInlineLiveEngine(deps) {
       eligible
     if (waiting && (wasReadback || (!said && wantsAnswer(heard)))) {
       // The user asked something and got silence, or spoke over a result being read aloud.
-      // Ask once for the answer and keep the turn open so the reply is logged beside it.
+      // Ask once for the answer and keep the turn open until the reply finishes.
       replyNudged = sendText(wasReadback
         ? `[Reply reminder] While you were reading that result, the user said: "${heard.slice(-600)}". Answer it now, or call ask_hermes if it is about their work.`
         : '[Reply reminder] The user finished speaking and is waiting. Answer now, or call ask_hermes if it is about their work.')
@@ -1893,7 +1824,7 @@ function createInlineLiveEngine(deps) {
       !(engineFirst && isLiveCallMetaQuestion(heard)) && detectUnfiredPromise(said)) {
       promiseNudged = sendText('[Delegation reminder] You promised to do work for the user. Call ask_hermes now with their request and any relevant visual context.')
     }
-    settleDirectTurn(run, wasReadback)
+    settleDirectTurn()
     deliverNotices()
     return false
   }
@@ -2076,7 +2007,6 @@ function createInlineLiveEngine(deps) {
             proactivePref: proactivePref ?? result.proactive_video_pref ?? result.proactive_video ?? false,
             delegationMode,
             rantLock: effectiveRantLock,
-            logAllTurns: result.log_all_turns !== false,
             screenOverlay: result.overlay_supported === true && result.screen_overlay !== false,
             desktopControl: result.desktop_control === true && result.overlay_supported !== false,
             pauseOnMouseMove: result.pause_on_mouse_move === true,
@@ -2112,7 +2042,7 @@ function createInlineLiveEngine(deps) {
           run.abortSetup = null
         }
         if (live !== run || run.stopping || !properties) return
-        const { model, runtime, logAllTurns, defaultVideoMode } = properties
+        const { model, runtime, defaultVideoMode } = properties
         const previousRuntime = run.runtime
         const hadOverlay = run.screenOverlay || run.desktopControl
         const optionsChanged = voice !== run.voice || rantLock !== run.rantLock
@@ -2121,7 +2051,6 @@ function createInlineLiveEngine(deps) {
         if (rantLock === run.rantLock) run.rantLock = properties.rantLock
         run.delegationMode = properties.delegationMode
         run.runtime = runtime
-        run.logAllTurns = run.allowLogging && logAllTurns
         run.screenOverlay = properties.screenOverlay && !run.overlayUnavailable
         run.pauseOnMouseMove = properties.pauseOnMouseMove
         if (!run.refreshControl) {
@@ -2507,9 +2436,8 @@ function createInlineLiveEngine(deps) {
     const run = {
       playbackTurn: 0, resumeHandle: '', toolIds: new Set(), playing: new Map(), playAt: 0, nextMeter: 0, thinking: false,
       lastInputAt: 0, lastReadbackEndedAt: 0, profileFields: profileFields(),
-      allowLogging: (opts.logAllTurns ?? deps.logAllTurns) !== false,
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
-      chatBusy: false, chatAdmission: null, externalPartial: '', deferredLogs: [],
+      chatBusy: false, chatAdmission: null, externalPartial: '',
       annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false, pauseOnMouseMove: false,
       recentCompletions: new Map(), pendingOriginChecks: new Set(),
       recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
@@ -2607,17 +2535,12 @@ function createInlineLiveEngine(deps) {
     run.silentGain?.disconnect()
     stopTracks(run.micStream)
     flushAudio(run)
-    if (!run.chatBusy && !tasks.size) {
-      const draining = drainDeferredLogs(run)
-      if (draining) await draining
-    }
-    clearTimeoutImpl(run.logRetry)
     if (run.connection) closeSocket(run.connection)
     live = null
     publish({ active: false, phase: 'idle', previewDataUrl: '', webcamReady: false, micLevel: 0,
       userTranscript: '', modelTranscript: '', unconfirmedCorrection: '' })
     // Delegated turns keep the chat's connection until they report, or 15 minutes pass.
-    void Promise.all([run.logging, tasksSettled()]).finally(() => deps.onStopped?.())
+    void tasksSettled().finally(() => deps.onStopped?.())
     await Promise.all([run.audio, run.playAudio].map(async ctx => {
       try { await ctx?.close() } catch { /* already closed */ }
     }))
@@ -4126,7 +4049,6 @@ function LiveStrip() {
 
 // Keys are the plugin's /settings keys.
 const SETTING_DEFAULTS = {
-  fallback_to_default_key: true,
   model: 'gemini-4-live',
   voice: 'Kore',
   thinking_level: 'minimal',
@@ -4134,7 +4056,6 @@ const SETTING_DEFAULTS = {
   silence_duration_ms: 700,
   settle_ms: 200,
   default_rant_lock: false,
-  log_all_turns: true,
   google_search: false,
   instructions: '',
   proactive_video: true,
@@ -4148,7 +4069,6 @@ const SETTING_DEFAULTS = {
 }
 
 const SETTING_LABELS = {
-  fallback_to_default_key: 'Use default profile key if unset',
   model: 'Model',
   voice: 'Voice',
   thinking_level: 'Thinking level',
@@ -4156,7 +4076,6 @@ const SETTING_LABELS = {
   silence_duration_ms: 'End-of-turn pause',
   settle_ms: 'Handoff buffer',
   default_rant_lock: 'Start calls in Rant Lock',
-  log_all_turns: 'Log all voice turns to chat',
   google_search: 'Google Search grounding',
   instructions: 'Voice instructions',
   proactive_video: 'Proactive video',
@@ -4415,11 +4334,7 @@ function SettingsPage() {
       }
 
       const ignored = (result?.ignored || []).filter(key => key in patch)
-      if (Object.hasOwn(patch, 'fallback_to_default_key') && !stale()) {
-        await reload(stale)
-      } else {
-        await load(stale)
-      }
+      await load(stale)
       setDrafts(all => {
         const next = { ...all[profile] }
 
@@ -4525,16 +4440,13 @@ function SettingsPage() {
   const keyFound = status ? (status.key_found ?? status.has_key ?? status.api_key_present) : row?.key_found
   const keyMissing = keyFound !== undefined && !keyFound
   const keySource = (status ? status.key_source : row?.key_source) || ''
-  const borrowed = !isDefault && Boolean(keyFound) && (status?.key_fallback || /fallback/i.test(keySource))
-  const keyText = borrowed
-    ? `Using ${mainName}'s key`
-    : keyFound
-      ? `Found${keySource ? ` (${keySource})` : ''}`
-      : keyMissing
-        ? 'Not found'
-        : busy
-          ? 'Checking...'
-          : 'Unknown'
+  const keyText = keyFound
+    ? `Found${keySource ? ` (${keySource})` : ''}`
+    : keyMissing
+      ? 'Not found'
+      : busy
+        ? 'Checking...'
+        : 'Unknown'
 
   const screen = status && (status.screen_capture ?? status.screen)
   const screenText =
@@ -4569,9 +4481,7 @@ function SettingsPage() {
             : 'Not available. Install and enable the plugin for this profile.'
 
   const unsupported = status?.settings
-    ? Object.keys(SETTING_DEFAULTS).filter(
-        key => !(key in status.settings) && !(isDefault && key === 'fallback_to_default_key')
-      )
+    ? Object.keys(SETTING_DEFAULTS).filter(key => !(key in status.settings))
     : []
 
   const options = row ? rows : [{ name: profile }, ...rows]
@@ -4650,17 +4560,10 @@ function SettingsPage() {
             className: 'gli-field',
             children: [jsx('span', { className: 'gli-label', children: 'API key' }), jsx('span', { children: keyText })]
           }, 'key-status'),
-          isDefault
-            ? null
-            : jsx(Toggle, {
-                checked: form.fallback_to_default_key,
-                label: `Use ${mainName}'s key if unset`,
-                onChange: value => set('fallback_to_default_key', value)
-              }, 'fallback'),
           jsx('div', {
             className: keyMissing ? 'gli-error' : 'gli-hint',
             role: keyMissing ? 'alert' : undefined,
-            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.${keyMissing && !isDefault ? ` You can also turn on "Use ${mainName}'s key if unset" and save.` : ''}`
+            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
           }, 'key-hint')
         ]
       }),
@@ -4797,11 +4700,6 @@ function SettingsPage() {
             onChange: value => set('default_rant_lock', value)
           }, 'rant'),
           jsx(Toggle, {
-            checked: form.log_all_turns,
-            label: 'Log all voice turns to chat',
-            onChange: value => set('log_all_turns', value)
-          }, 'log'),
-          jsx(Toggle, {
             checked: form.google_search,
             hint: 'May hit quota limits on free keys',
             label: 'Google Search grounding',
@@ -4925,8 +4823,7 @@ const QUICK_SWITCHES = [
   ['proactive_video', 'Proactive video', 'Speak up when screen or camera matters'],
   ['screen_overlay', 'Screen notch & drawing', 'Show the call pill and allow drawings on your shared screen'],
   ['desktop_control', SETTING_LABELS.desktop_control, 'Let Gemini operate your shared macOS screen'],
-  ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send'],
-  ['log_all_turns', 'Log voice turns', 'Save direct voice turns to chat']
+  ['default_rant_lock', 'Start in Rant Lock', 'Hold your turn until you press Send']
 ]
 const QUICK_SEGMENTS = [
   ['default_video_mode', 'Start with video', VIDEO_OPTIONS.map(([id, label]) => ({ id, label }))],
@@ -5204,7 +5101,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.3' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.4' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

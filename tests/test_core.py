@@ -375,8 +375,14 @@ def test_key_resolution_order(config, monkeypatch):
     assert core.resolve_api_key() == ("m", "GEMINI_API_KEY")
     values["GEMINI_LIVE_API_KEY"] = "l"
     assert core.resolve_api_key() == ("l", "GEMINI_LIVE_API_KEY")
+    # Literal api_key in config.yaml is ignored; only the active profile's secret API is consulted.
     _settings_in(config, api_key="from-setting")
-    assert core.resolve_api_key() == ("from-setting", "plugin setting api_key")
+    assert core.resolve_api_key() == ("l", "GEMINI_LIVE_API_KEY")
+    values.clear()
+    assert core.resolve_api_key() == ("", "")
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({})
+    assert missing.value.status == 412 and "GEMINI_LIVE_API_KEY" in str(missing.value)
     assert "api_key" not in core.load_settings()
 
 
@@ -387,13 +393,17 @@ def test_no_credential_file_is_read(monkeypatch, isolated_home):
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", forbid_open)
         patch.setattr("builtins.open", forbid_open)
-        patch.setitem(sys.modules, "agent.secret_scope", None)  # outside Hermes
+        patch.setitem(sys.modules, "agent.secret_scope", None)  # secret API unavailable
         patch.setattr(core, "_secret", _REAL_SECRET)
-        assert core.resolve_api_key() == ("", "")
         patch.setenv("GEMINI_API_KEY", f"  {FAKE_AQ} ")
-        assert core.resolve_api_key() == (FAKE_AQ, "GEMINI_API_KEY")
+        patch.setenv("GEMINI_LIVE_API_KEY", FAKE_KEY)
+        # Never fall back to raw os.environ when agent.secret_scope is unavailable.
+        assert core.resolve_api_key() == ("", "")
+        with pytest.raises(core.GeminiApiError) as missing:
+            core.create_session({})
+        assert missing.value.status == 412 and "GEMINI_LIVE_API_KEY" in str(missing.value)
     source = (ROOT / "core.py").read_text()
-    for gone in ("dotenv", "resolve_provider_secret", "save_env_value", "set_api_key"):
+    for gone in ("dotenv", "resolve_provider_secret", "save_env_value", "set_api_key", "plugin setting api_key"):
         assert gone not in source
 
 
@@ -412,10 +422,66 @@ def test_http_error_is_scrubbed(monkeypatch):
         body = io.BytesIO(f'{{"error":{{"message":"API key {FAKE_AQ} invalid"}}}}'.encode())
         raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, body)
 
-    monkeypatch.setattr(core.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", boom)
     with pytest.raises(core.GeminiApiError) as err:
         core._google_request(core.TOKEN_URL, FAKE_AQ, {"a": 1})
     assert err.value.status == 400 and FAKE_AQ not in str(err.value)
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("body", [None, {"uses": 1}])
+def test_google_request_refuses_redirects_without_forwarding_key(status_code, body):
+    import http.server
+    import threading
+
+    target_hits: list[dict[str, str]] = []
+
+    class TargetHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            target_hits.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    target = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target.server_address[1]
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status_code)
+            self.send_header("Location", f"http://127.0.0.1:{target_port}/steal")
+            self.end_headers()
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    redirector = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    redirect_port = redirector.server_address[1]
+    t1 = threading.Thread(target=target.serve_forever, daemon=True)
+    t2 = threading.Thread(target=redirector.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+    try:
+        with pytest.raises(core.GeminiApiError) as err:
+            core._google_request(f"http://127.0.0.1:{redirect_port}/v1beta/auth_tokens", FAKE_KEY, body)
+        assert err.value.status == status_code
+        assert "redirect" in str(err.value).lower()
+        assert FAKE_KEY not in str(err.value)
+        assert target_hits == []
+    finally:
+        redirector.shutdown()
+        redirector.server_close()
+        target.shutdown()
+        target.server_close()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
 
 
 def test_list_live_models_filters_and_pages(monkeypatch):
@@ -646,7 +712,7 @@ def test_routes(monkeypatch, config):
     monkeypatch.setattr(api.core, "_secret", lambda name: "")
     paths = {(method, route.path) for route in api.router.routes for method in route.methods}
     assert paths == {("GET", "/status"), ("GET", "/models"), ("POST", "/session"),
-                     ("GET", "/profiles"), ("POST", "/log-turn"), ("GET", "/turn-origin"),
+                     ("GET", "/profiles"), ("GET", "/turn-origin"),
                      ("GET", "/screen-sources"), ("GET", "/screen-frame"), ("GET", "/settings"),
                      ("POST", "/settings"), ("GET", "/voices"),
                      ("POST", "/copy-settings"), ("POST", "/voice-preview"),
@@ -719,17 +785,33 @@ def test_policy_handles_background_kanban_updates_naturally(mode):
         assert needle in core._POLICY and needle in text
 
 
-def test_log_all_turns_defaults_on(config, monkeypatch):
-    assert core.DEFAULT_SETTINGS["log_all_turns"] is True
-    assert core.load_settings()["log_all_turns"] is True
+def test_direct_voice_history_writes_and_key_fallback_are_removed(config, monkeypatch):
+    assert "log_all_turns" not in core.DEFAULT_SETTINGS
+    assert "fallback_to_default_key" not in core.DEFAULT_SETTINGS
+    assert not hasattr(core, "log_voice_turn")
+    assert not hasattr(core, "_live_chat")
+    assert not hasattr(core, "_default_home_if_other")
+    assert not hasattr(core, "FALLBACK_KEY_SOURCE")
+
+    source = (ROOT / "core.py").read_text()
+    for forbidden in ("SessionDB", "append_message", "_ensure_session_db_row", "tui_gateway",
+                      "fallback_to_default_key", "_default_home_if_other", "FALLBACK_KEY_SOURCE",
+                      "urllib.request.urlopen"):
+        assert forbidden not in source
+
+    manifest = (ROOT / "plugin.yaml").read_text()
+    assert "log_all_turns" not in manifest
+    assert "fallback_to_default_key" not in manifest
+
     written = {}
     monkeypatch.setattr(core, "_write_setting", written.__setitem__)
-    assert core.save_settings({"log_all_turns": "off"})["ok"] and written == {"log_all_turns": False}
-    manifest = (ROOT / "plugin.yaml").read_text()
-    assert "  log_all_turns:\n    type: bool\n    default: true\n" in manifest
+    result = core.save_settings({"log_all_turns": True, "fallback_to_default_key": True})
+    assert result["ok"] is True and result["saved"] == []
+    assert result["ignored"] == ["fallback_to_default_key", "log_all_turns"]
+    assert written == {}
 
 
-# ── profiles and transcript (real Hermes, temp home) ────────────────────────────────────────────
+# ── profiles (real Hermes, temp home) ───────────────────────────────────────────────────────────
 
 @pytest.fixture
 def profile_secrets(monkeypatch):
@@ -762,119 +844,14 @@ def home(monkeypatch, tmp_path):
     return root
 
 
-def _new_chat(folder: Path, session_id: str) -> None:
-    from hermes_state import SessionDB
-    with SessionDB(db_path=folder / "state.db") as db:
-        db.create_session(session_id, "desktop")
-
-
-def _rows(folder: Path, session_id: str) -> list[tuple[str, str]]:
-    import sqlite3
-    with sqlite3.connect(folder / "state.db") as db:
-        return db.execute("SELECT role, content FROM messages WHERE session_id = ? ORDER BY id",
-                          (session_id,)).fetchall()
-
-
-def test_log_voice_turn_writes_both_sides(home):
-    _new_chat(home, "chat-1")
-    assert core.log_voice_turn("chat-1", " what time is it ", "Half past nine.") == {"ok": True, "logged": 2}
-    assert core.log_voice_turn("chat-1", "", "Still here.") == {"ok": True, "logged": 1}
-    assert core.log_voice_turn("chat-1", "thanks", None) == {"ok": True, "logged": 1}
-    assert _rows(home, "chat-1") == [("user", "what time is it"), ("assistant", "Half past nine."),
-                                     ("assistant", "Still here."), ("user", "thanks")]
-    from hermes_state import SessionDB
-    with SessionDB(db_path=home / "state.db", read_only=True) as db:
-        assert db.get_session("chat-1")["message_count"] == 4
-
-
-def test_log_voice_turn_uses_the_named_profile(home):
-    alpha = home / "profiles" / "alpha"
-    _new_chat(home, "root-chat")
-    _new_chat(alpha, "alpha-chat")
-    assert core.log_voice_turn("alpha-chat", "hi", "hello", "alpha") == {"ok": True, "logged": 2}
-    assert _rows(alpha, "alpha-chat") == [("user", "hi"), ("assistant", "hello")]
-    assert _rows(home, "alpha-chat") == []
-    assert not core.log_voice_turn("root-chat", "hi", "hello", "alpha")["ok"]
-    assert _rows(home, "root-chat") == []
-
-
-def test_log_voice_turn_refusals(home):
-    assert core.log_voice_turn("chat-1", "hi", "")["error"] == "That chat is not saved yet."
-    assert not (home / "state.db").exists()
-    _new_chat(home, "chat-1")
-    for args in (("", "hi", "yo"), (None, "hi", "yo"), ("chat-1", "  ", ""), ("chat-1", 3, None)):
-        result = core.log_voice_turn(*args)
-        assert result["ok"] is False and result["logged"] == 0 and result["error"]
-    assert core.log_voice_turn("ghost", "hi", "yo") == {"ok": False, "logged": 0,
-                                                        "error": "That chat is not saved yet."}
-    assert core.log_voice_turn("chat-1", "hi", "yo", "../x")["ok"] is False
-    assert _rows(home, "chat-1") == [] == _rows(home, "ghost")
-
-
-def test_log_voice_turn_honours_the_setting(home):
-    _new_chat(home, "chat-1")
-    (home / "config.yaml").write_text(
-        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        log_all_turns: false\n")
-    assert core.log_voice_turn("chat-1", "hi", "yo") == {"ok": True, "logged": 0,
-                                                         "skipped": "log_all_turns is off"}
-    assert _rows(home, "chat-1") == []
-
-
-def _fake_gateway(monkeypatch, chats: dict) -> None:
-    """The two things the backend's chat gateway exposes that the turn log uses."""
-    def ensure(chat):
-        from hermes_state import SessionDB
-        folder = Path(chat.get("profile_home") or os.environ["HERMES_HOME"])
-        with SessionDB(db_path=folder / "state.db") as db:
-            if db.get_session(chat["session_key"]) is None:
-                db.create_session(chat["session_key"], "desktop")
-
-    gateway = types.ModuleType("tui_gateway.server")
-    gateway._sessions, gateway._ensure_session_db_row = chats, ensure
-    monkeypatch.setitem(sys.modules, "tui_gateway.server", gateway)
-
-
-def test_log_voice_turn_resolves_an_open_chat_by_runtime_id(home, monkeypatch):
-    alpha = home / "profiles" / "alpha"
-    _fake_gateway(monkeypatch, {"rt-1": {"session_key": "stored-1"},
-                                "rt-2": {"session_key": "stored-2", "profile_home": str(alpha)}})
-    # A chat voice is the first thing to touch: no store, no row.
-    assert core.log_voice_turn("rt-1", "hi", "hello") == {"ok": True, "logged": 2}
-    assert core.log_voice_turn("rt-1", "bye", "") == {"ok": True, "logged": 1}
-    assert _rows(home, "stored-1") == [("user", "hi"), ("assistant", "hello"), ("user", "bye")]
-    assert _rows(home, "rt-1") == []
-    # The chat's own profile wins over the one the call was opened under.
-    assert core.log_voice_turn("rt-2", "yo", "hey", "default") == {"ok": True, "logged": 2}
-    assert _rows(alpha, "stored-2") == [("user", "yo"), ("assistant", "hey")]
-    assert _rows(home, "stored-2") == []
-    assert core.log_voice_turn("rt-unknown", "hi", "yo")["ok"] is False
-
-
-def test_log_voice_turn_falls_back_to_the_stored_id_off_the_chats_backend(home, monkeypatch):
-    alpha = home / "profiles" / "alpha"
-    _new_chat(alpha, "alpha-stored")
-    # This backend has no tui_gateway, or holds other chats: the runtime id names nothing here.
-    monkeypatch.delitem(sys.modules, "tui_gateway.server", raising=False)
-    assert core.log_voice_turn("rt-elsewhere", "hi", "hello", "alpha", "alpha-stored") == {"ok": True, "logged": 2}
-    _fake_gateway(monkeypatch, {"rt-other": {"session_key": "other"}})
-    assert core.log_voice_turn("rt-elsewhere", "bye", "", "alpha", " alpha-stored ") == {"ok": True, "logged": 1}
-    assert _rows(alpha, "alpha-stored") == [("user", "hi"), ("assistant", "hello"), ("user", "bye")]
-    # An open chat in this backend still wins over the stored id the client sent.
-    _fake_gateway(monkeypatch, {"rt-here": {"session_key": "here-stored"}})
-    assert core.log_voice_turn("rt-here", "yo", "", None, "alpha-stored") == {"ok": True, "logged": 1}
-    assert _rows(home, "here-stored") == [("user", "yo")]
-    assert core.log_voice_turn("rt-elsewhere", "hi", "yo", "alpha", "ghost")["error"] == "That chat is not saved yet."
-
-
 def test_profile_status_and_settings_do_not_cross(home, monkeypatch, profile_secrets):
     alpha = home / "profiles" / "alpha"
     # The launch process has a key in its environment; alpha has none of its own.
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
     assert core.status()["key_found"] is True
     assert core.status("default")["key_found"] is True
-    assert core.status("alpha")["key_source"] == core.FALLBACK_KEY_SOURCE
-    assert core.save_settings({"fallback_to_default_key": False}, "alpha")["ok"]
     assert core.status("alpha")["key_found"] is False
+    assert core.status("alpha")["key_source"] == ""
     profile_secrets[alpha] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
     assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
 
@@ -961,12 +938,7 @@ def test_profile_routes(home):
     assert client.get("/settings", params={"profile": "alpha"}).json()["settings"]["voice"] == "Zephyr"
     assert client.post("/session", json={"profile": "../x"}).status_code == 400
     assert client.post("/session", params={"profile": "nobody"}, json={}).status_code == 404
-
-    _new_chat(home / "profiles" / "alpha", "chat-9")
-    turn = {"session_id": "chat-9", "user_text": "hi", "assistant_text": "yo"}
-    assert client.post("/log-turn", params={"profile": "alpha"}, json=turn).json() == {"ok": True, "logged": 2}
-    unsaved = client.post("/log-turn", json=turn)
-    assert unsaved.status_code == 200 and unsaved.json()["ok"] is False
+    assert client.post("/log-turn", json={"session_id": "chat-9", "user_text": "hi"}).status_code == 404
 
 
 def test_session_identity_belongs_to_the_called_profile(home, monkeypatch, profile_secrets):
@@ -994,7 +966,7 @@ def test_session_identity_belongs_to_the_called_profile(home, monkeypatch, profi
 
 NEW_DEFAULTS = {"delegation_mode": "engine_first", "default_video_mode": "off",
                 "default_rant_lock": False, "settle_ms": 200, "video_fps": 1.0,
-                "screen_max_width": 1280, "screen_quality": 82, "fallback_to_default_key": True}
+                "screen_max_width": 1280, "screen_quality": 82}
 
 
 def test_new_settings_defaults_reach_status_and_settings():
@@ -1037,7 +1009,6 @@ def test_numeric_settings_are_clamped(config, monkeypatch, key, given, expected)
 @pytest.mark.parametrize("patch", [
     {"delegation_mode": "always"}, {"default_video_mode": "tv"}, {"default_rant_lock": "maybe"},
     {"settle_ms": "fast"}, {"settle_ms": True}, {"video_fps": "nan"}, {"screen_quality": [80]},
-    {"fallback_to_default_key": 2},
 ])
 def test_bad_values_are_refused(monkeypatch, patch):
     monkeypatch.setattr(core, "_write_setting", lambda *a: pytest.fail("must not write"))
@@ -1097,7 +1068,7 @@ def test_session_returns_saved_settings_and_default_rant_lock(config, monkeypatc
                         lambda url, key, body=None: sent.append(body) or {"name": "auth_tokens/fake"})
     saved = {"delegation_mode": "balanced", "default_video_mode": "screen", "default_rant_lock": True,
              "settle_ms": 600, "video_fps": 2.0, "screen_max_width": 1600, "screen_quality": 70,
-             "fallback_to_default_key": False, "silence_duration_ms": 2200, "google_search": True,
+             "silence_duration_ms": 2200, "google_search": True,
              "instructions": "Be brief.", "voice": "Puck"}
     _settings_in(config, **saved)
     session = core.create_session({})
@@ -1109,39 +1080,41 @@ def test_session_returns_saved_settings_and_default_rant_lock(config, monkeypatc
     assert FAKE_KEY not in str(session)
 
 
-# ── default profile key fallback ────────────────────────────────────────────────────────────────
+# ── profile credential isolation ────────────────────────────────────────────────────────────────
 
-def test_named_bot_borrows_the_default_key(home, monkeypatch, profile_secrets):
+def test_named_profile_never_borrows_the_default_key(home, monkeypatch, profile_secrets):
     alpha = home / "profiles" / "alpha"
     profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
-    for view in (core.status("alpha"), core.settings_view("alpha")):
-        assert view["key_source"] == "default profile fallback" and FAKE_KEY not in str(view)
+    # Even a legacy fallback_to_default_key: true entry in config.yaml must not switch profiles.
+    (alpha / "config.yaml").write_text(
+        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        fallback_to_default_key: true\n")
     assert core.status("default")["key_source"] == "GEMINI_API_KEY"
-    rows = {row["name"]: row["key_source"] for row in core.list_profiles()["profiles"]}
-    assert rows == {"default": "GEMINI_API_KEY", "alpha": "default profile fallback"}
+    assert core.status("alpha")["key_found"] is False and core.status("alpha")["key_source"] == ""
+    assert core.settings_view("alpha")["api_key_set"] is False and core.settings_view("alpha")["key_source"] == ""
+    rows = {row["name"]: (row["key_found"], row["key_source"]) for row in core.list_profiles()["profiles"]}
+    assert rows == {"default": (True, "GEMINI_API_KEY"), "alpha": (False, "")}
 
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({"profile": "alpha"})
+    assert missing.value.status == 412
+    assert "GEMINI_LIVE_API_KEY" in str(missing.value)
+
+    profile_secrets[alpha] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
+    assert core.status("alpha")["key_found"] is True and core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
     used = []
     monkeypatch.setattr(core, "_google_request",
                         lambda url, key, body=None: used.append(key) or {"name": "auth_tokens/fake"})
     session = core.create_session({"profile": "alpha"})
-    borrowed = used == [FAKE_KEY]
-    assert borrowed and FAKE_KEY not in str(session)
-
-    profile_secrets[alpha] = {"GEMINI_LIVE_API_KEY": FAKE_AQ}
-    assert core.status("alpha")["key_source"] == "GEMINI_LIVE_API_KEY"
-    profile_secrets.pop(alpha)
-    (alpha / "config.yaml").write_text(
-        "plugins:\n  entries:\n    gemini-live-inline:\n      settings:\n        fallback_to_default_key: false\n")
-    assert core.status("alpha")["key_found"] is False
-    with pytest.raises(core.GeminiApiError) as missing:
-        core.create_session({"profile": "alpha"})
-    assert missing.value.status == 412
+    assert used == [FAKE_AQ] and FAKE_AQ not in str(session) and FAKE_KEY not in str(session)
 
 
-def test_fallback_when_the_process_is_the_named_bot(home, monkeypatch, profile_secrets):
+def test_no_fallback_when_the_process_is_the_named_bot(home, monkeypatch, profile_secrets):
     profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
     monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
-    assert core.status()["key_source"] == "default profile fallback"
+    assert core.status()["key_found"] is False and core.status()["key_source"] == ""
+    with pytest.raises(core.GeminiApiError) as missing:
+        core.create_session({})
+    assert missing.value.status == 412
 
 
 def test_no_key_anywhere(home):
@@ -1294,6 +1267,7 @@ def test_voice_preview_request_and_cache(monkeypatch):
 
 def test_preview_cache_is_per_profile_with_shared_key_and_display_name(home, monkeypatch, profile_secrets):
     profile_secrets[home] = {"GEMINI_API_KEY": FAKE_KEY}
+    profile_secrets[home / "profiles" / "alpha"] = {"GEMINI_API_KEY": FAKE_KEY}
     monkeypatch.setattr(core, "_bot_name", lambda home: "Demo")
     calls = _fake_tts(monkeypatch)
     assert not core.preview_voice("Kore", "default")["cached"]
@@ -1441,6 +1415,7 @@ def test_all_curated_voices_ship_with_offline_previews(monkeypatch):
     monkeypatch.setattr(core, "resolve_api_key", unexpected)
     monkeypatch.setattr(core, "_secret", unexpected)
     monkeypatch.setattr(core.urllib.request, "urlopen", unexpected)
+    monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", unexpected)
     names = {name for name, _ in core.CURATED_VOICES}
     assert len(names) == len(core.CURATED_VOICES) == 30
     assert {p.name for p in folder.glob("*.mp3")} == {f"{name}.mp3" for name in names}
@@ -1455,6 +1430,7 @@ def test_all_curated_voices_ship_with_offline_previews(monkeypatch):
 def test_bundled_preview_needs_no_key_and_makes_no_call(monkeypatch):
     path = _clip("Kore")
     monkeypatch.setattr(core.urllib.request, "urlopen", lambda *a, **k: pytest.fail("no HTTP"))
+    monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", lambda *a, **k: pytest.fail("no HTTP"))
     calls = _fake_tts(monkeypatch)
     expected = {"ok": True, "voice": "Kore", "mime_type": "audio/mpeg",
                 "data_url": f"data:audio/mpeg;base64,{_b64(CLIP)}", "cached": True, "prerecorded": True}
@@ -2157,9 +2133,10 @@ def test_accessibility_hint_names_osascript_and_hermes(config, monkeypatch):
     assert core.overlay_action(dict(CLICK))["error"] == core._NO_ACCESSIBILITY
 
 
-def test_version_is_0_2_3():
-    assert "\nversion: 0.2.3\n" in (ROOT / "plugin.yaml").read_text()
-    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.3"
+def test_version_is_0_2_4():
+    assert core.VERSION == "0.2.4"
+    assert "\nversion: 0.2.4\n" in (ROOT / "plugin.yaml").read_text()
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.4"
 
 
 @pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
