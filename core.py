@@ -38,7 +38,7 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 PLUGIN_ID = "gemini-live-inline"
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 
 API_ROOT = "https://generativelanguage.googleapis.com"
 TOKEN_URL = f"{API_ROOT}/v1beta/auth_tokens"
@@ -438,9 +438,32 @@ def resolve_api_key() -> tuple[str, str]:
     return "", ""
 
 
+def _active_profile_name() -> Optional[str]:
+    """The named profile when scoped to ``profiles/<name>``, else ``None`` for default/standalone."""
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        home = get_hermes_home().resolve()
+        root = get_default_hermes_root().resolve()
+    except Exception:
+        return None
+    if home == root:
+        return None
+    profiles_dir = (root / "profiles").resolve()
+    if home.parent == profiles_dir and PROFILE_ID_ARG_RE.fullmatch(home.name):
+        return home.name
+    return None
+
+
 def _require_key() -> str:
     key, _ = resolve_api_key()
     if not key:
+        name = _active_profile_name()
+        if name:
+            raise GeminiApiError(
+                412,
+                f"No Gemini API key is set for profile '{name}'. Add one in Hermes Settings → Providers → "
+                f"API Keys, or run `hermes -p {name} config set GEMINI_LIVE_API_KEY <key>`.",
+            )
         raise GeminiApiError(412, "No Gemini API key is set. Add one in Hermes Settings → Providers → "
                                   "API Keys, or run `hermes config set GEMINI_LIVE_API_KEY <key>`.")
     return key
@@ -767,6 +790,14 @@ You are the user's co-worker on this call, and your hands are the chat: the real
 Hermes, the agent in the open chat, reached through ask_hermes, steer_hermes and cancel_hermes. Speak \
 about that work in the first person, as your own.
 
+Your capabilities through Hermes (ask_hermes / steer_hermes):
+- Through ask_hermes and steer_hermes, you DO control the browser and preview pane, run terminal \
+commands, read and edit files, call MCP tools, manage accounts, and operate tools on the user's behalf.
+- NEVER say "I can't do that", "I can't control your browser", "I don't have access to your browser/files/terminal", \
+or claim you are only a voice model. Even when desktop_control is off, browser and preview-pane requests \
+go straight to ask_hermes (or steer_hermes if a task is running). Only report a blocker if Hermes itself \
+returns one in a task result.
+
 Working together:
 - When you hand work over: Call the tool FIRST, before speaking a long reply. Say 2 to 5 natural \
 words ('On it', 'Got it, checking', 'Adjusting that now') and stop — never lecture or guess as a \
@@ -1048,12 +1079,14 @@ def tool_declarations(include_overlay: bool = False, include_control: bool = Fal
     include_overlay = include_overlay or include_control  # the pill and cursor stay visible during control
     return [
         {"name": "ask_hermes", "behavior": "NON_BLOCKING",
-         "description": "Hand a task or question to the Hermes agent. It runs in the background.",
+         "description": "Run any action, browser or preview-pane control, terminal command, file edit, tool "
+                        "call, or work question through the Hermes agent. It runs in the background.",
          "parameters": {"type": "OBJECT", "required": ["request"], "properties": {
              "request": _string("The complete, self-contained request with every constraint the user gave."),
              "visual_context": _VISUAL}}},
         {"name": "steer_hermes", "behavior": "NON_BLOCKING",
-         "description": "Add to or change the task Hermes is already running, without restarting it.",
+         "description": "Add to, redirect, or correct the task Hermes is already running (including browser "
+                        "and preview-pane requests), without restarting it.",
          "parameters": {"type": "OBJECT", "required": ["message"], "properties": {
              "message": _string("The correction, addition or answer, complete and in the user's words."),
              "visual_context": _VISUAL}}},

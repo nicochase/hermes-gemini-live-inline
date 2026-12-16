@@ -215,7 +215,7 @@ test('the call looks up persisted row IDs through the profile-scoped turn-origin
 
 test('quick timing shows custom values and saves numeric presets to the selected profile', async t => {
   const { document, saves } = await mount(t, { settings: { settle_ms: 350 } })
-  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.4/)
+  assert.match(document.querySelector('.gli-quick-foot').textContent, /v0\.2\.5/)
   const [pause, buffer] = document.querySelectorAll('.gli-quick-timing')
   const selected = group => group.querySelector('[aria-pressed="true"]')?.textContent
   assert.equal(pause.getAttribute('aria-label'), 'End-of-turn pause')
@@ -492,14 +492,15 @@ for (const delivered of [false, undefined]) {
   })
 }
 
-test('quick popover reflects v0.2.4 without direct turn logging', async t => {
+test('quick popover reflects v0.2.5 without direct turn logging', async t => {
   const quick = await mount(t, { settings: true })
-  assert.match(quick.document.body.textContent, /All Gemini Live settings · v0\.2\.4/)
+  assert.match(quick.document.body.textContent, /All Gemini Live settings · v0\.2\.5/)
   assert.doesNotMatch(quick.document.body.textContent, /Log voice turns/i)
 })
 
-test('full settings omits key fallback and direct turn logging toggles', async t => {
+test('full settings omits key fallback and direct turn logging toggles and scopes key command to the selected profile', async t => {
   const full = await mount(t, { fullSettings: true })
   assert.doesNotMatch(full.document.body.textContent, /key if unset/i)
   assert.doesNotMatch(full.document.body.textContent, /Log all voice turns/i)
+  assert.match(full.document.body.textContent, /hermes -p assistant config set GEMINI_LIVE_API_KEY <key>/)
 })

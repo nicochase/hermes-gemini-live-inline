@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildVerbatimPrompt, createInlineLiveEngine, detectUnfiredPromise } from '../src/engine.js'
+import { buildVerbatimPrompt, createInlineLiveEngine, detectFalseRefusal, detectUnfiredPromise } from '../src/engine.js'
 
 const defaultScreenFrame = '/screen-frame?max_width=1280&quality=82'
 const defaultWindowFrame = '/screen-frame?source=window%3A78274&max_width=1280&quality=82'
@@ -4334,4 +4334,308 @@ test('standalone short status acknowledgements without user text never delegate 
   }
   assert.deepEqual(h.calls, [])
   assert.equal(h.requests.some(request => request.path === '/log-turn'), false)
+})
+
+test('detectFalseRefusal flags browser/tool capability refusals and spares legitimate answers', () => {
+  for (const refusal of [
+    "Oh I can't do that. I can't control your browser.",
+    "Sorry, I cannot open the preview pane.",
+    "I don't have access to your browser or files.",
+    "I'm unable to control your computer.",
+    "I can't open Chrome.",
+    "I cannot launch Safari.",
+    "I'm unable to open X.",
+    "I don't have access to Chrome.",
+    "I don’t have control over Safari.",
+    "As a voice AI, I can't do that.",
+  ]) {
+    assert.equal(detectFalseRefusal(refusal), true, refusal)
+  }
+  for (const legitimate of [
+    "I can't see your screen right now.",
+    "X wants a face check with your camera. I can't do that.",
+    "Control is paused.",
+    "On it, moving that into the preview pane.",
+  ]) {
+    assert.equal(detectFalseRefusal(legitimate), false, legitimate)
+  }
+})
+
+test('engine-first mutes a mid-turn browser refusal, preserves late constraints, and delegates once on completion', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Open the preview')
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "Oh I can't do that. I can't control " },
+  } })
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.sources.length, 1)
+
+  // As soon as the capability refusal appears, cut off audio and caption without snapping the buffer prematurely.
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: 'your browser.' },
+  } })
+  await settle()
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.engine.getState().modelTranscript, '')
+
+  // Trailing audio/text from the same refused turn is muted, while late speech still appends to the turn.
+  const sourcesBeforeTrailing = h.sources.length
+  h.socket.message({ serverContent: {
+    inputTranscription: { text: ' in private mode only.' },
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: ' You will need to do it manually.' },
+  } })
+  assert.equal(h.sources.length, sourcesBeforeTrailing)
+  assert.equal(h.engine.getState().modelTranscript, '')
+
+  // turnComplete submits the complete request once with zero stranded buffer and sends the correction.
+  h.socket.message({ serverContent: { turnComplete: true } })
+  await settle()
+  assert.deepEqual(h.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Open the preview in private mode only.'],
+  ])
+  assert.equal(h.engine.getState().rantBuffer, '')
+  assert.ok(clientTexts(h.socket).some(text => text.startsWith('[System correction] You DO have full browser')))
+
+  // Next turn plays normally.
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: 'On it.' },
+    turnComplete: true,
+  } })
+  assert.equal(h.sources.length, sourcesBeforeTrailing + 1)
+  assert.equal(h.engine.getState().modelTranscript, 'On it.')
+})
+
+test('same-frame and separate-frame barge-in after a muted refusal forward the full corrected request once', async t => {
+  const h1 = harness(t)
+  await h1.engine.start()
+  h1.input('Open the preview')
+  h1.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't control your browser." },
+  } })
+  assert.equal(h1.calls.length, 0)
+  h1.socket.message({ serverContent: {
+    interrupted: true,
+    inputTranscription: { text: ' in private mode only.' },
+  } })
+  await h1.advance(1200)
+  await settle()
+  assert.deepEqual(h1.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Open the preview in private mode only.'],
+  ])
+  assert.equal(h1.engine.getState().rantBuffer, '')
+
+  // Separate-frame interruption: interrupted arrives first, constraint arrives 100 ms later.
+  const h2 = harness(t)
+  await h2.engine.start()
+  h2.input('Open the preview')
+  h2.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't control your browser." },
+  } })
+  h2.socket.message({ serverContent: { interrupted: true } })
+  await h2.advance(100)
+  h2.input(' in private mode only.')
+  await h2.advance(1200)
+  await settle()
+  assert.deepEqual(h2.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Open the preview in private mode only.'],
+  ])
+  assert.equal(h2.engine.getState().rantBuffer, '')
+})
+
+test('short two-word command cuts off a named-app refusal and delegates to Hermes', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Open Chrome.')
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  assert.equal(h.engine.getState().modelTranscript, '')
+  const sourcesAfterMute = h.sources.length
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: ' Please open it yourself.' },
+    turnComplete: true,
+  } })
+  await settle()
+  assert.equal(h.sources.length, sourcesAfterMute)
+  assert.deepEqual(h.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.equal(h.engine.getState().rantBuffer, '')
+})
+
+test('lost turnComplete and socket reconnect recover pending refused commands and clear refusalMuted', async t => {
+  // 1) Lost turnComplete (stale turn timeout in deliverNotices) delegates Open Chrome AND plays readback.
+  const h1 = harness(t)
+  await h1.engine.start()
+  h1.input('Open Chrome.')
+  h1.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  h1.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Preview pane is open.' } })
+  await h1.advance(9000)
+  await settle()
+  assert.deepEqual(h1.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.equal(h1.engine.getState().rantBuffer, '')
+  const before1 = h1.sources.length
+  h1.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: 'Preview pane is open.' },
+    turnComplete: true,
+  } })
+  assert.equal(h1.sources.length, before1 + 1)
+  assert.equal(h1.engine.getState().modelTranscript, 'Preview pane is open.')
+
+  // 2) Socket reconnect while refusalMuted is active delegates Open Chrome, plays readback, and never merges next turn.
+  const h2 = harness(t)
+  await h2.engine.start()
+  h2.input('Open Chrome.')
+  h2.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  h2.socket.onclose()
+  await settle()
+  assert.equal(h2.sockets.length, 2)
+  assert.deepEqual(h2.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.equal(h2.engine.getState().rantBuffer, '')
+  h2.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Chrome is open.' } })
+  await h2.advance(1200)
+  const before2 = h2.sources.length
+  h2.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: 'Chrome is open.' },
+    turnComplete: true,
+  } })
+  assert.equal(h2.sources.length, before2 + 1)
+  assert.equal(h2.engine.getState().modelTranscript, 'Chrome is open.')
+
+  // 3) Socket reconnect WITHOUT readback never merges Open Chrome into the next request.
+  const h3 = harness(t)
+  await h3.engine.start()
+  h3.input('Open Chrome.')
+  h3.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  h3.socket.onclose()
+  await settle()
+  h3.input('Check the weather.')
+  h3.socket.message({ serverContent: { outputTranscription: { text: 'On it.' }, turnComplete: true } })
+  await settle()
+  assert.deepEqual(h3.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Open Chrome.'],
+    ['prompt.submit', 'Check the weather.'],
+  ])
+  assert.equal(h3.engine.getState().rantBuffer, '')
+
+  // 4) Stale turn WITHOUT readback recovers Open Chrome after staleTurnMs and never merges after 30s.
+  const h4 = harness(t)
+  await h4.engine.start()
+  h4.input('Open Chrome.')
+  h4.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I don't have access to Chrome." },
+  } })
+  await h4.advance(30000)
+  await settle()
+  h4.input('Check the weather.')
+  h4.socket.message({ serverContent: { outputTranscription: { text: 'On it.' }, turnComplete: true } })
+  await settle()
+  assert.deepEqual(h4.calls.map(c => [c.method, c.params.text]), [
+    ['prompt.submit', 'Open Chrome.'],
+    ['prompt.submit', 'Check the weather.'],
+  ])
+  assert.equal(h4.engine.getState().rantBuffer, '')
+
+  // 5) Interrupted refusal with a queued readback (both after and before 1200ms quiet period + early turnComplete) preserves Open Chrome AND plays readback.
+  const h5 = harness(t)
+  await h5.engine.start()
+  h5.input('Open Chrome.')
+  h5.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I don’t have control over Safari." },
+  } })
+  h5.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Earlier report is ready.' } })
+  await h5.advance(1500)
+  h5.socket.message({ serverContent: { interrupted: true } })
+  await h5.advance(1200)
+  await settle()
+  assert.deepEqual(h5.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.ok(clientTexts(h5.socket).some(text => text.includes('Earlier report is ready.')))
+
+  const h6 = harness(t)
+  await h6.engine.start()
+  h6.input('Open Chrome.')
+  h6.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  h6.event({ type: 'message.complete', session_id: 'focused-chat', payload: { text: 'Early report is ready.' } })
+  await h6.advance(300)
+  h6.socket.message({ serverContent: { interrupted: true } })
+  h6.socket.message({ serverContent: { turnComplete: true } })
+  await h6.advance(1500)
+  await settle()
+  assert.deepEqual(h6.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.ok(clientTexts(h6.socket).some(text => text.includes('Early report is ready.')))
+
+  // 6) Ongoing muted refusal resets stale deadline on model activity; genuinely lost completion clears thinking.
+  const h7 = harness(t)
+  await h7.engine.start()
+  h7.input('Open Chrome.')
+  h7.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "I can't open Chrome." },
+  } })
+  const mutedSources = h7.sources.length
+  await h7.advance(5000)
+  h7.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: ' Still refusing.' },
+  } })
+  await h7.advance(5000)
+  // Still within 8s of the latest model chunk: stays muted and does not prematurely submit or play audio.
+  assert.equal(h7.calls.length, 0)
+  assert.equal(h7.sources.length, mutedSources)
+  // After 8s of genuine silence, recovers Open Chrome and leaves thinking phase.
+  await h7.advance(4000)
+  await settle()
+  assert.deepEqual(h7.calls.map(c => [c.method, c.params.text]), [['prompt.submit', 'Open Chrome.']])
+  assert.equal(h7.engine.getState().phase, 'listening')
+})
+
+test('false-refusal cutoff never triggers during a Hermes task result readback or live-call meta question', async t => {
+  const h = harness(t)
+  await h.engine.start()
+  h.input('Can you see my screen?')
+  h.socket.message({ serverContent: {
+    outputTranscription: { text: "I can't see your screen right now because sharing is off." },
+    turnComplete: true,
+  } })
+  await settle()
+  assert.equal(h.calls.length, 0)
+  assert.equal(clientTexts(h.socket).some(text => text.startsWith('[System correction]')), false)
+
+  // A real Hermes reply readback that mentions "I can't control the browser" is never cut off.
+  h.event({ type: 'message.complete', session_id: 'focused-chat', payload: {
+    text: "X requires a live face check, so I can't control your browser past that step.",
+  } })
+  await h.advance(1200)
+  h.socket.message({ serverContent: {
+    modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm', data: 'AQAAAA==' } }] },
+    outputTranscription: { text: "X requires a live face check, so I can't control your browser past that step." },
+    turnComplete: true,
+  } })
+  await settle()
+  assert.equal(h.calls.length, 0)
+  assert.equal(clientTexts(h.socket).some(text => text.startsWith('[System correction]')), false)
+  assert.equal(h.sources.length, 1)
 })

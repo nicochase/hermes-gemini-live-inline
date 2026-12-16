@@ -2010,7 +2010,7 @@ function SettingsPage() {
           jsx('div', {
             className: keyMissing ? 'gli-error' : 'gli-hint',
             role: keyMissing ? 'alert' : undefined,
-            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
+            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "${isDefault ? 'hermes' : `hermes -p ${profile}`} config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
           }, 'key-hint')
         ]
       }),
@@ -2548,7 +2548,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.4' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.5' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

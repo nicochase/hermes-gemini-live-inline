@@ -100,6 +100,14 @@ function detectUnfiredPromise(text) {
   return /\b(?:i(?:['’]ll| will| am|['’]m going to|['’]m)|let me)\s+(?:(?:just|quickly|now|go ahead and)\s+)*(?:check|pull|look\s+(?:up|into|for)|find|fetch|verify|update|send|run|search|start|create|write|open|draft|present|message|text|email|ensure|remember|bring\s+(?:it|that|them|those|up)|show\s+(?:you|them)\s+(?:the|those|that|it|them|your|his|her|their)\b|(?:get|take)\s+(?:that|a look)|(?:check|pull|updat|send|search|fetch|runn|draft|present|messag|email|bring)ing)\b|\b(?:checking|pulling|updating|sending|drafting|looking (?:it|that) up)\s+(?:on\s+)?(?:that|this|it|the [\w -]{1,45})\s+(?:right\s+)?now\b/i.test(text) || /\bfrom now on\b/i.test(text)
 }
 
+function detectFalseRefusal(text) {
+  if (typeof text !== 'string' || !text.trim()) return false
+  if (/\b(?:i(?:\s+can(?:['’]t|not)|(?:\s+am|['’]m)\s+(?:not\s+able|unable)\s+to|\s+don['’]t\s+have\s+(?:the\s+ability\s+to|access\s+to|control\s+over))\s+(?:directly\s+)?(?:control|operate|interact\s+with|access|open|launch|use|drive|click|type\s+(?:in|into)|navigate|run|execute|browse|modify|edit|manage)\s+(?:your\s+|the\s+|a\s+|an\s+|any\s+|external\s+)?(?:browser|preview\s+pane|web\s*page|websites?|tabs?|windows?|computer|desktop|mac|files?|terminal|shell|commands?|apps?|applications?|programs?|software|tools?|system|links?|urls?)|i\s+don['’]t\s+have\s+(?:access\s+to|control\s+over)\s+(?:your\s+|the\s+)?(?:browser|preview\s+pane|files?|terminal|computer|desktop|tools?|apps?|applications?)|as\s+(?:a|an)\s+(?:voice\s+)?(?:ai|language\s+model|assistant)\b[\s\S]{0,60}\b(?:can(?:['’]t|not)|unable|don['’]t\s+have))\b/i.test(text)) {
+    return true
+  }
+  return /\b(?:I(?:\s+can(?:['’]t|not)|(?:\s+am|['’]m)\s+(?:not\s+able|unable)\s+to|\s+don['’]t\s+have\s+(?:the\s+ability\s+to|access\s+to|control\s+over))\s+(?:directly\s+)?(?:control|operate|interact\s+with|access|open|launch|use|drive|click|type\s+(?:in|into)|navigate|run|execute|browse)|I\s+don['’]t\s+have\s+(?:access\s+to|control\s+over))\s+(?:your\s+|the\s+)?[A-Z][A-Za-z0-9.+-]{0,24}\b/.test(text)
+}
+
 function wordCount(text) {
   return text.match(/\S+/g)?.length ?? 0
 }
@@ -223,6 +231,7 @@ function createInlineLiveEngine(deps) {
   let asked = false
   let replyNudged = false
   let promiseNudged = false
+  let refusalMuted = false
   // A model turn is open from the first output (or a text we send) until its real end. Text sent
   // with turnComplete interrupts an open turn, so results and notices wait for it to close.
   let turnOpen = false
@@ -500,6 +509,15 @@ function createInlineLiveEngine(deps) {
       const staleIn = (live.lastModelAt ?? 0) + (live.runtime?.staleTurnMs ?? STALE_TURN_MS) - now
       if (staleIn > 0) return retry(staleIn)
       turnOpen = false
+      refusalMuted = false
+      clearTimeoutImpl(live.refusalStaleTimer)
+      live.refusalStaleTimer = null
+      const wasRefusal = live.refusalUtterance === utterance
+      live.refusalUtterance = -1
+      if (wasRefusal) {
+        utteranceEnded = true
+        delegateEngineTurn(live, { fromRefusal: true, preserveNotices: true })
+      }
       if (quietFor >= (live.runtime?.silenceMs ?? NOTICE_QUIET_MS)) utteranceEnded = true
       live.thinking = false
       refreshPhase(live)
@@ -535,6 +553,12 @@ function createInlineLiveEngine(deps) {
       backgroundUpdates.length = 0
     }
     live.lastModelAt = now
+    refusalMuted = false
+    if (live.interruptedTurnTimer == null) {
+      clearTimeoutImpl(live.refusalStaleTimer)
+      live.refusalStaleTimer = null
+      live.refusalUtterance = -1
+    }
     spoken = modelText = ''
     openTurn()
     readback = true
@@ -1632,7 +1656,10 @@ function createInlineLiveEngine(deps) {
             if (gap < (run.runtime?.silenceMs ?? NOTICE_QUIET_MS)) run.continuationTurn = utterance
           }
           if (run.playing.size && (spoken || modelText)) rememberPlayback(run, spoken || modelText)
-          utteranceEnded = asked = replyNudged = promiseNudged = turnHandled = false
+          utteranceEnded = asked = replyNudged = promiseNudged = refusalMuted = turnHandled = false
+          clearTimeoutImpl(run.refusalStaleTimer)
+          run.refusalStaleTimer = null
+          run.refusalUtterance = -1
           if (run.delegationMode === 'engine_first') turnInterrupted = false
           spoken = modelText = ''
         }
@@ -1653,7 +1680,7 @@ function createInlineLiveEngine(deps) {
         if (!connection.rantLock && run.delegationMode === 'engine_first' && !asked &&
           run.localVisualUtterance !== utterance && state.rantBuffer.trim() &&
           run.interruptedTurnTimer == null) {
-          run.interruptionHasSpeech = Boolean(input?.trim())
+          run.interruptionHasSpeech = Boolean(input?.trim()) || run.refusalUtterance === utterance
           const settleMs = run.interruptionHasSpeech ? interruptionDelay(run) : (run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
           run.interruptedTurnTimer = setTimeoutImpl(() => recoverInterruptedTurn(run), settleMs)
         }
@@ -1662,7 +1689,9 @@ function createInlineLiveEngine(deps) {
         turnInterrupted = true
         utteranceEnded = true
         // Keep an outstanding tool's claim until new speech starts, including during ASR settle.
-        replyNudged = promiseNudged = false
+        replyNudged = promiseNudged = refusalMuted = false
+        clearTimeoutImpl(run.refusalStaleTimer)
+        run.refusalStaleTimer = null
         spoken = modelText = ''
         if (state.modelTranscript) publish({ modelTranscript: '' })
       } else {
@@ -1674,17 +1703,28 @@ function createInlineLiveEngine(deps) {
           openTurn()
         }
         for (const part of content.modelTurn?.parts ?? []) {
-          if (!part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
-          if (part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
+          if (!refusalMuted && !part.thought && typeof part.text === 'string') modelText = (modelText + part.text).slice(-1800)
+          if (!refusalMuted && part.inlineData?.mimeType?.startsWith('audio/pcm') && part.inlineData.data) {
             try { playPcm(run, part.inlineData.data) } catch { /* discard a malformed audio part */ }
           }
         }
         const output = content.outputTranscription?.text
-        if (typeof output === 'string' && output.length) {
+        if (!refusalMuted && typeof output === 'string' && output.length) {
           spoken += output
           const caption = modelCaptionStarted ? state.modelTranscript + output : output.trimStart()
           modelCaptionStarted = true
           publish({ modelTranscript: caption.slice(-INLINE_LIVE_CAPTION_LIMIT) })
+        }
+        if (refusalMuted && (content.modelTurn || content.outputTranscription)) {
+          scheduleRefusalStale(run)
+        } else if (!refusalMuted && run.delegationMode === 'engine_first' && !readback &&
+          detectFalseRefusal(spoken || modelText) && engineTurnCandidate(run, { fromRefusal: true })) {
+          flushAudio(run)
+          refusalMuted = true
+          run.refusalUtterance = utterance
+          scheduleRefusalStale(run)
+          spoken = modelText = ''
+          if (state.modelTranscript) publish({ modelTranscript: '' })
         }
       }
     }
@@ -1702,6 +1742,7 @@ function createInlineLiveEngine(deps) {
       // Only the old model turn ended. Finish this sentence after a quiet gap,
       // resetting the timer on each new transcription chunk.
       turnOpen = false
+      refusalMuted = false
       run.thinking = false
       if (!interruptedSpeech) {
         run.interruptionHasSpeech = true
@@ -1742,22 +1783,34 @@ function createInlineLiveEngine(deps) {
     return true
   }
 
-  function delegateEngineTurn(run) {
-    if (run.connection?.rantLock) return false
-    if (asked || pendingRant || submittedUtterance === utterance || run.localVisualUtterance === utterance) return false
+  function engineTurnCandidate(run, { fromRefusal = false } = {}) {
+    if (run.connection?.rantLock) return null
+    if (asked || pendingRant || submittedUtterance === utterance || run.localVisualUtterance === utterance) return null
     const inFlight = run.submittingTranscript
     const text = inFlight && state.rantBuffer.startsWith(inFlight) ? state.rantBuffer.slice(inFlight.length) : state.rantBuffer
     const heard = text.trim()
-    if (isLiveCallMetaQuestion(heard)) return false
+    if (!heard || isLiveCallMetaQuestion(heard)) return null
     const words = wordCount(heard)
     const continuation = run.continuationTurn === utterance && heard && !wantsAnswer(heard) && !isAcknowledgement(heard)
     const steer = (continuation || (words <= MAX_STEERING_WORDS && STEERING_PREFIX.test(heard))) &&
       (submitting || tasks.size || busyCallSession(run))
-    if (!steer && ((words < 3 && !isExplicitQuestion(heard)) || isAcknowledgement(heard))) return false
+    if (!steer && !fromRefusal && ((words < 3 && !isExplicitQuestion(heard)) || isAcknowledgement(heard))) return null
+    if (!steer && fromRefusal && isAcknowledgement(heard)) return null
+    return { text, steer }
+  }
+
+  function delegateEngineTurn(run, { fromRefusal = false, preserveNotices = false } = {}) {
+    const candidate = engineTurnCandidate(run, { fromRefusal })
+    if (!candidate) return false
+    const { text, steer } = candidate
 
     // Reserve the words before any async work so the next turn can only capture fresh speech.
     asked = true
-    beginVoiceRequest(run)
+    if (preserveNotices) {
+      if (run) clearReadbackCooldown(run)
+    } else {
+      beginVoiceRequest(run)
+    }
     setBuffer(state.rantBuffer.slice(0, state.rantBuffer.length - text.length))
     const snapshot = { text, utterance }
     if (steer) void controlTask('steer_hermes', { message: text }, snapshot)
@@ -1769,13 +1822,31 @@ function createInlineLiveEngine(deps) {
     return Math.max(run.runtime?.silenceMs ?? NOTICE_QUIET_MS, run.runtime?.settleMs ?? DEFAULT_SETTLE_MS)
   }
 
+  function scheduleRefusalStale(run) {
+    clearTimeoutImpl(run.refusalStaleTimer)
+    run.refusalStaleTimer = setTimeoutImpl(() => {
+      run.refusalStaleTimer = null
+      if (live !== run || run.stopping || run.refusalUtterance !== utterance) return
+      turnOpen = false
+      refusalMuted = false
+      run.thinking = false
+      run.refusalUtterance = -1
+      utteranceEnded = true
+      delegateEngineTurn(run, { fromRefusal: true, preserveNotices: true })
+      refreshPhase(run)
+      deliverNotices()
+    }, run.runtime?.staleTurnMs ?? STALE_TURN_MS)
+  }
+
   function recoverInterruptedTurn(run) {
     if (run.interruptedTurnTimer == null) return false
     clearTimeoutImpl(run.interruptedTurnTimer)
     run.interruptedTurnTimer = null
     run.overlappingTurn = null
     utteranceEnded = true
-    return delegateEngineTurn(run)
+    const wasRefusal = run.refusalUtterance === utterance
+    run.refusalUtterance = -1
+    return delegateEngineTurn(run, { fromRefusal: wasRefusal, preserveNotices: wasRefusal })
   }
 
   // Runs once per model turn. True when it sent a reply reminder and the frame is finished.
@@ -1783,7 +1854,12 @@ function createInlineLiveEngine(deps) {
     run.playbackTurn += 1
     turnOpen = false
     utteranceEnded = true
+    refusalMuted = false
+    clearTimeoutImpl(run.refusalStaleTimer)
+    run.refusalStaleTimer = null
+    const wasRefusal = run.refusalUtterance === utterance
     const recovered = recoverInterruptedTurn(run)
+    run.refusalUtterance = -1
     if (turnHandled) {
       deliverNotices()
       return false
@@ -1799,7 +1875,12 @@ function createInlineLiveEngine(deps) {
       rememberPlayback(run, said)
     }
     const engineFirst = run.delegationMode === 'engine_first'
-    if (recovered || (engineFirst && !interrupted && delegateEngineTurn(run))) {
+    const delegated = !recovered && engineFirst && !interrupted &&
+      delegateEngineTurn(run, { fromRefusal: wasRefusal, preserveNotices: wasRefusal })
+    if (recovered || delegated) {
+      if (delegated && wasRefusal) {
+        sendText('[System correction] You DO have full browser, preview pane, terminal, file, and tool access through Hermes. That request was just handed to Hermes — stop refusing, say "On it" briefly, and wait for the task result.')
+      }
       deliverNotices()
       return false
     }
@@ -2076,7 +2157,15 @@ function createInlineLiveEngine(deps) {
         }
         const proactiveChanged = effectiveProactive !== proactiveFor(run.proactivePref, run.videoMode)
         if (proactiveChanged) run.resumeHandle = ''
-        turnOpen = readback = turnInterrupted = false
+        turnOpen = readback = turnInterrupted = refusalMuted = false
+        clearTimeoutImpl(run.refusalStaleTimer)
+        run.refusalStaleTimer = null
+        const wasRefusal = run.refusalUtterance === utterance
+        run.refusalUtterance = -1
+        if (wasRefusal) {
+          utteranceEnded = true
+          delegateEngineTurn(run, { fromRefusal: true, preserveNotices: true })
+        }
         deliverNotices()
         if (!optionsChanged && !proactiveChanged && !run.refreshControl) break
       } while (live === run)
@@ -2439,6 +2528,7 @@ function createInlineLiveEngine(deps) {
       pinnedSessionId, storedSessionId, focusedSessionId: pinnedSessionId,
       chatBusy: false, chatAdmission: null, externalPartial: '',
       annotationRevision: 0, controlRevision: 0, approvalRevision: 0, desktopControl: false, pauseOnMouseMove: false,
+      refusalUtterance: -1,
       recentCompletions: new Map(), pendingOriginChecks: new Set(),
       recentReadbacks: [], recentSubmits: [], delegationMode: 'engine_first',
       voice: voice || undefined,
@@ -2447,7 +2537,7 @@ function createInlineLiveEngine(deps) {
       videoMode: INLINE_LIVE_VIDEO_MODES.includes(opts.videoMode) ? opts.videoMode : undefined,
     }
     live = run
-    asked = replyNudged = promiseNudged = readback = turnOpen = turnInterrupted = turnHandled = false
+    asked = replyNudged = promiseNudged = refusalMuted = readback = turnOpen = turnInterrupted = turnHandled = false
     utteranceEnded = true
     submittedUtterance = -1
     spoken = modelText = ''
@@ -2517,6 +2607,9 @@ function createInlineLiveEngine(deps) {
     clearTimeoutImpl(deliverTimer)
     deliverTimer = null
     clearTimeoutImpl(run.interruptedTurnTimer)
+    clearTimeoutImpl(run.refusalStaleTimer)
+    run.refusalStaleTimer = null
+    run.refusalUtterance = -1
     notices.length = 0
     backgroundUpdates.length = 0
     if (pendingRant) {
@@ -4563,7 +4656,7 @@ function SettingsPage() {
           jsx('div', {
             className: keyMissing ? 'gli-error' : 'gli-hint',
             role: keyMissing ? 'alert' : undefined,
-            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "hermes config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
+            children: `${keyMissing ? `${label} has no Gemini API key. ` : ''}Add your Gemini key in Hermes Settings → Providers → API Keys, or run "${isDefault ? 'hermes' : `hermes -p ${profile}`} config set GEMINI_LIVE_API_KEY <key>", then click Check Connection.`
           }, 'key-hint')
         ]
       }),
@@ -5101,7 +5194,7 @@ function QuickSettingsMenu({ close, connection, profile }) {
           onClick: openSettings,
           type: 'button',
           children: [
-            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.4' }),
+            jsx('span', { className: 'gli-source-name', children: 'All Gemini Live settings · v0.2.5' }),
             jsx('span', { 'aria-hidden': true, children: '›' })
           ]
         })

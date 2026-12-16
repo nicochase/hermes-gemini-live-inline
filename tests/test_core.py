@@ -2133,10 +2133,38 @@ def test_accessibility_hint_names_osascript_and_hermes(config, monkeypatch):
     assert core.overlay_action(dict(CLICK))["error"] == core._NO_ACCESSIBILITY
 
 
-def test_version_is_0_2_4():
-    assert core.VERSION == "0.2.4"
-    assert "\nversion: 0.2.4\n" in (ROOT / "plugin.yaml").read_text()
-    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.4"
+def test_version_is_0_2_5():
+    assert core.VERSION == "0.2.5"
+    assert "\nversion: 0.2.5\n" in (ROOT / "plugin.yaml").read_text()
+    assert json.loads((ROOT / "dashboard" / "manifest.json").read_text())["version"] == "0.2.5"
+
+
+def test_policy_and_tools_forbid_false_browser_refusals():
+    setup = core.build_setup()
+    text = _text(setup)
+    for needle in (
+        "control the browser and preview pane",
+        "NEVER say \"I can't do that\", \"I can't control your browser\"",
+        "Even when desktop_control is off, browser and preview-pane requests go straight to ask_hermes",
+    ):
+        assert needle in text
+    decls = {d["name"]: d["description"] for d in setup["tools"][0]["functionDeclarations"]}
+    assert "browser" in decls["ask_hermes"].lower() and "preview-pane" in decls["ask_hermes"].lower()
+    assert "browser" in decls["steer_hermes"].lower() and "preview-pane" in decls["steer_hermes"].lower()
+
+
+def test_missing_key_error_includes_profile_flag_for_named_profile(home):
+    with pytest.raises(core.GeminiApiError) as default_err:
+        core.create_session({})
+    assert default_err.value.status == 412
+    assert "`hermes config set GEMINI_LIVE_API_KEY <key>`" in str(default_err.value)
+    assert "-p " not in str(default_err.value)
+
+    with pytest.raises(core.GeminiApiError) as alpha_err:
+        core.create_session({"profile": "alpha"})
+    assert alpha_err.value.status == 412
+    assert "for profile 'alpha'" in str(alpha_err.value)
+    assert "`hermes -p alpha config set GEMINI_LIVE_API_KEY <key>`" in str(alpha_err.value)
 
 
 @pytest.mark.parametrize("platform,granted", [("darwin", True), ("darwin", False), ("linux", None)])
